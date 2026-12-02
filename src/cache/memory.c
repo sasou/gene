@@ -286,7 +286,7 @@ void gene_memory_init() {
 	}
 	if (!GENE_G(cache_easy)) {
 		PALLOC_HASHTABLE(GENE_G(cache_easy));
-		zend_hash_init(GENE_G(cache_easy), 8, NULL, NULL, 1);
+		zend_hash_init(GENE_G(cache_easy), 8, NULL, gene_file_cache_easy_dtor, 1);
 	}
 	if (!GENE_G(cache_expiry)) {
 		PALLOC_HASHTABLE(GENE_G(cache_expiry));
@@ -1162,38 +1162,121 @@ zval * gene_memory_get_by_config(char *keyString, size_t keyString_len, char *pa
 }
 /* }}} */
 
-/** {{{ filenode * file_cache_get_easy(char *keyString, int keyString_len)
- */
-filenode * file_cache_get_easy(char *keyString, size_t keyString_len) {
-	filenode *result;
+/* [GENE_FIX:2026-12-02] cache_easy ownership: the table owns both the
+ * filenode (value dtor) and its plain refcounted persistent key (created by
+ * zend_hash_str_update_mem), so TTL/capacity deletes free everything. No
+ * filenode pointer ever escapes the cache lock: callers work on copies and
+ * re-find by key for every state transition. */
+void gene_file_cache_easy_dtor(zval *zv) {
+	pefree(Z_PTR_P(zv), 1);
+}
+
+/** {{{ file_cache_easy_snapshot: copy the node under the read lock */
+bool file_cache_easy_snapshot(const char *key, size_t len, filenode *out) {
+	filenode *p;
 	GENE_CACHE_RDLOCK();
-	result = zend_hash_str_find_ptr(GENE_G(cache_easy), keyString, keyString_len);
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p) *out = *p;
 	GENE_CACHE_RDUNLOCK();
-	return result;
+	return p != NULL;
 }
 /* }}} */
 
-/** {{{ void file_cache_set_val(char *val, size_t keyString_len, int times, zend_long validity)
- */
-void file_cache_set_val(char *val, size_t keyString_len, zend_long times,
-		zend_long validity) {
-	filenode n;
-	zend_string *key;
-	if (UNEXPECTED(!gene_memory_write_allowed("file cache update"))) {
-		return;
-	}
-	n.stime = time(NULL);
-	n.ftime = times;
-	n.validity = validity;
-	n.status = 0;
-	key = gene_str_persistent(val, keyString_len);
+/** {{{ file_cache_easy_claim: atomically take the reload slot of an existing,
+ * idle node (status 0 -> 1, refresh stime/validity). Returns 0 when the node
+ * vanished or another loader already holds it. */
+bool file_cache_easy_claim(const char *key, size_t len, zend_long now, zend_long validity, filenode *out) {
+	filenode *p;
+	bool ok = 0;
 	GENE_CACHE_WRLOCK();
-	zend_hash_update_mem(GENE_G(cache_easy), key, &n, sizeof(filenode));
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p && p->status == 0) {
+		p->status = 1;
+		p->stime = now;
+		p->validity = validity;
+		*out = *p;
+		ok = 1;
+	}
 	GENE_CACHE_WRUNLOCK();
-	/* zend_hash_update_mem calls zend_hash_update internally, which
-	 * increments the key's refcount. For persistent interned strings,
-	 * zend_string_release is a no-op, so we must NOT pefree the key here.
-	 * The key will be freed when the HashTable is destroyed. */
+	return ok;
+}
+/* }}} */
+
+/** {{{ file_cache_easy_insert: insert a claimed (status=1) node for a new key.
+ * Bounded by GENE_FILE_CACHE_EASY_MAX; when full, up to
+ * GENE_FILE_CACHE_EASY_SWEEP idle entries are evicted oldest-first. Returns
+ * 0 if the key is already present or no slot could be freed (the caller then
+ * imports uncached). */
+bool file_cache_easy_insert(const char *key, size_t len, const filenode *n) {
+	HashTable *ht = GENE_G(cache_easy);
+	bool ok = 0;
+	GENE_CACHE_WRLOCK();
+	if (!zend_hash_str_exists(ht, key, len)) {
+		if (zend_hash_num_elements(ht) >= GENE_FILE_CACHE_EASY_MAX) {
+			uint32_t budget = GENE_FILE_CACHE_EASY_SWEEP;
+			HashPosition pos;
+			zend_hash_internal_pointer_reset_ex(ht, &pos);
+			while (budget-- > 0) {
+				zval *zv = zend_hash_get_current_data_ex(ht, &pos);
+				if (!zv) break;
+				if (((filenode *)Z_PTR_P(zv))->status == 0) {
+					zend_string *k = NULL;
+					zend_ulong idx;
+					zend_hash_get_current_key_ex(ht, &k, &idx, &pos);
+					zend_hash_move_forward_ex(ht, &pos);
+					if (k) zend_hash_del(ht, k);
+					GENE_G(cache_easy_evicted)++;
+				} else {
+					zend_hash_move_forward_ex(ht, &pos);
+				}
+			}
+		}
+		if (zend_hash_num_elements(ht) < GENE_FILE_CACHE_EASY_MAX) {
+			ok = zend_hash_str_update_mem(ht, key, len, (void *)n, sizeof(filenode)) != NULL;
+		}
+	}
+	GENE_CACHE_WRUNLOCK();
+	return ok;
+}
+/* }}} */
+
+/** {{{ file_cache_easy_commit: release the reload slot and publish the result */
+void file_cache_easy_commit(const char *key, size_t len, zend_long ftime, zend_long fmtime, zend_long ftry) {
+	filenode *p;
+	GENE_CACHE_WRLOCK();
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p) {
+		p->ftime = ftime;
+		p->fmtime = fmtime;
+		p->ftry = ftry;
+		p->status = 0;
+	}
+	GENE_CACHE_WRUNLOCK();
+}
+/* }}} */
+
+/** {{{ file_cache_easy_release: drop the reload slot without changing state */
+void file_cache_easy_release(const char *key, size_t len) {
+	filenode *p;
+	GENE_CACHE_WRLOCK();
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p) p->status = 0;
+	GENE_CACHE_WRUNLOCK();
+}
+/* }}} */
+
+/** {{{ file_cache_easy_expire: TTL delete, only if the node is idle and still stale */
+bool file_cache_easy_expire(const char *key, size_t len, zend_long now, zend_long ttl) {
+	filenode *p;
+	bool del = 0;
+	GENE_CACHE_WRLOCK();
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p && p->status == 0 && (now - p->stime) > ttl) {
+		zend_hash_str_del(GENE_G(cache_easy), key, len);
+		del = 1;
+	}
+	GENE_CACHE_WRUNLOCK();
+	return del;
 }
 /* }}} */
 

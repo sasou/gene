@@ -183,6 +183,34 @@ static bool rpool_idle_pop(gene_redis_pool_object *o, zval *conn_out, zend_long 
 	*ts_out = o->idle_ts[o->idle_n];
 	return 1;
 }
+
+/* Remove the entry at `pos` (0 = oldest/bottom), shifting newer entries down. */
+static bool rpool_idle_take_at(gene_redis_pool_object *o, zend_long pos, zval *conn_out, zend_long *ts_out) {
+	if (pos < 0 || pos >= o->idle_n) return 0;
+	ZVAL_COPY_VALUE(conn_out, &o->idle[pos]);
+	*ts_out = o->idle_ts[pos];
+	o->idle_n--;
+	if (pos < o->idle_n) {
+		memmove(&o->idle[pos], &o->idle[pos + 1], (size_t)(o->idle_n - pos) * sizeof(zval));
+		memmove(&o->idle_ts[pos], &o->idle_ts[pos + 1], (size_t)(o->idle_n - pos) * sizeof(zend_long));
+	}
+	ZVAL_UNDEF(&o->idle[o->idle_n]);
+	return 1;
+}
+
+/* Insert at `pos` (clamped to the current depth), keeping borrow-side LIFO order above it. */
+static void rpool_idle_insert_at(gene_redis_pool_object *o, zend_long pos, zval *conn, zend_long ts) {
+	rpool_idle_push(o, conn, ts);
+	if (pos < 0) pos = 0;
+	if (pos < o->idle_n - 1) {
+		zval tmp;
+		ZVAL_COPY_VALUE(&tmp, &o->idle[o->idle_n - 1]);
+		memmove(&o->idle[pos + 1], &o->idle[pos], (size_t)(o->idle_n - 1 - pos) * sizeof(zval));
+		memmove(&o->idle_ts[pos + 1], &o->idle_ts[pos], (size_t)(o->idle_n - 1 - pos) * sizeof(zend_long));
+		ZVAL_COPY_VALUE(&o->idle[pos], &tmp);
+		o->idle_ts[pos] = ts;
+	}
+}
 static void rpool_stop_timer(zval *self);
 
 ZEND_BEGIN_ARG_INFO_EX(gene_redis_pool_void_arginfo, 0, 0, 0)
@@ -668,10 +696,14 @@ static void rpool_recycle_idle(zval *self)
                               ? Z_LVAL_P(idle_zv) : 60;
 
     /* Pop-check-push pattern avoids starving concurrent get() callers */
+    /* [GENE_FIX:2026-12-02] Oldest-first bottom cursor, see pool_recycle_idle():
+     * each idle connection is visited at most once per tick. */
+    zend_long cursor = 0;
     for (i = 0; i < size; i++) {
         zval conn;
         zend_long last_used;
-        if (!rpool_idle_pop(po, &conn, &last_used)) break;
+        if (cursor > po->idle_n) cursor = po->idle_n;
+        if (!rpool_idle_take_at(po, cursor, &conn, &last_used)) break;
         if (rpool_is_closed(self)) {
             zval_ptr_dtor(&conn);
             return;
@@ -698,7 +730,9 @@ static void rpool_recycle_idle(zval *self)
                 return;
             }
             if (alive) {
-                rpool_idle_push(po, &conn, last_used);
+                if (cursor > po->idle_n) cursor = po->idle_n;
+                rpool_idle_insert_at(po, cursor, &conn, last_used);
+                cursor++;
             } else {
                 rpool_decrement_count_unchecked(self);
                 count_cached--;

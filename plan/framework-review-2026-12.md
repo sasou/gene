@@ -56,3 +56,17 @@
 版本发布门槛：分别验证扩展编译、模块加载和行为，不复用跨 PHP 小版本或跨 NTS/ZTS 的 DLL/so。Linux FPM 与 Linux Swoole 单列；Swoole 至少覆盖 worker 重启、协程池借还及启用/禁用 `gene.swoole_getcid_capi` 两条分支（[`src/gene.c:117–146,195–225`](../src/gene.c#L117-L146)）。Windows CLI 冒烟、既有验收记录和本次静态比对都不能替代这套矩阵。
 
 **实施顺序：** 先修复 `cache_easy` 所有权与加载状态提交，再修两池巡检和日志生命周期；最后以隔离基准决定请求与 HTTP 热路径优化是否值得合入。
+
+## 5. 落地结果（2026-12-02）
+
+真实性核验：§1、§2 四项缺陷逐条对照源码复核，结论均成立（证据与原文一致）；§4 按要求跳过。构建：PHP 8.1.30 / 8.2.33 x64 NTS（vs16）零 warning；回归：PHP 8.2.35 CLI 加载新产物，`TestRunner` 全量通过（新增 `test/ConfigLoadTest.php` 8 项）。
+
+| 项 | 处理 | 位置 |
+| --- | --- | --- |
+| P1 两池巡检重访栈顶 | 已修。`recycleIdle`（PDO/Redis）与 PDO `healthCheck()` 改为「底部游标」：从最老端 `take_at(cursor)` 取候选，存活者 `insert_at(cursor)` 原位放回后游标上移；淘汰者不移动游标。每 tick 每连接至多探活一次，借用侧 LIFO 栈顶偏好不变，不在 I/O 前摘光空闲连接；探活让出期间借用方弹栈导致深度低于游标时自动收敛。`healthCheck()` 的 alive/dead 现为真实覆盖计数。 | `src/db/pool.c`（`pool_idle_take_at/insert_at`）、`src/cache/redis_pool.c`（`rpool_*`） |
+| P2 加载失败提交 mtime | 已修。`ftime` 只在 `gene_load_import()` 成功后提交（`fmtime=-1` 表示上次成功）；失败记录 `fmtime/ftry`、保留上次成功 `ftime`。mtime 变化立即重试；同 mtime 至多每 `GENE_FILE_CACHE_EASY_RETRY`(5s) 重试一次；warning 每个失败 mtime 只发一次。 | `src/app/application.c` `load_file()` |
+| P1 `cache_easy` 所有权 | 已修。表改用 value dtor 释放 `filenode`，键由 `zend_hash_str_update_mem` 生成普通引用计数持久串（未改全局 `gene_str_persistent()`），TTL 删除与销毁均完整回收。`file_cache_get_easy()` 裸指针接口删除，改为锁内 `snapshot/claim/insert/commit/release/expire`，每次状态迁移按键重查，导入执行不持锁；TTL 删除仅在节点空闲且仍过期时进行。容量上限 `GENE_FILE_CACHE_EASY_MAX`=4096，满时按插入序淘汰至多 64 个空闲项（计数 `Monitor::stats()['memory']['cache_easy_evicted']`），仍满则本次不缓存直接导入。 | `src/cache/memory.c/.h`、`src/gene.h`、`src/tool/monitor.c` |
+| P2 `log_keep_open` 生命周期 | 已修。句柄表加 value dtor；仅在打开成功后插表，重开失败摘除条目；上限 `GENE_LOG_STREAMS_MAX`=64（最老先关）；表在 RSHUTDOWN 销毁（早于请求资源表释放），MSHUTDOWN 仅见空表。本机 `setRuntimeType(2)` + `gene.log_keep_open=1` 200 路径×3 轮轮换、不可打开路径回退、进程退出均正常。 | `src/tool/log.c`、`src/gene.c` |
+| §3 `input($key)`、`load` stat 复用、ext-curl share | 未改。文档自身要求以 Linux FPM/Swoole 隔离基准决定是否合入，本机无该基准环境，不做无数据的热路径改动。`load` 的锁内 stat 已随 P2 重写移到锁外（claim 后 stat）。 | — |
+
+未验证边界：两池游标逻辑无本机 Swoole，仅经源码推演与编译验证，发布前需在 Linux Swoole 用数个可区分连接验证命中集合、过期回收与每 tick ping 次数；`cache_easy` 并发路径（ZTS 多线程）未压测。

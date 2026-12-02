@@ -235,6 +235,7 @@ PHP_METHOD(gene_monitor, stats) {
 	/* [GENE_FEATURE:2026-07-30 F6] cache_easy TTL governance telemetry. */
 	add_assoc_long(&mem, "cache_easy_ttl", GENE_G(cache_easy_ttl));
 	add_assoc_long(&mem, "cache_easy_expired", (zend_long)GENE_G(cache_easy_expired));
+	add_assoc_long(&mem, "cache_easy_evicted", (zend_long)GENE_G(cache_easy_evicted));
 	add_assoc_zval_ex(return_value, ZEND_STRL("memory"), &mem);
 
 	/* named DB pools (Gene\Pool static instances registry). */
@@ -312,6 +313,7 @@ PHP_METHOD(gene_monitor, reset) {
 	GENE_G(ctx_pool_miss) = 0;
 	GENE_G(closure_src_cache_flushes) = 0;
 	GENE_G(cache_easy_expired) = 0;
+	GENE_G(cache_easy_evicted) = 0;
 	GENE_G(route_eval_calls) = 0;
 	GENE_G(route_eval_bytes) = 0;
 	GENE_G(route_eval_compiled) = 0;

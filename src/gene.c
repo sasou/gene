@@ -1367,6 +1367,7 @@ static void php_gene_init_globals() {
 	/* [GENE_FEATURE:2026-07-30 F6] cache_easy_ttl comes from php.ini ��
 	 * do NOT zero it here (same rule as ctx_pool_prewarm). */
 	GENE_G(cache_easy_expired) = 0;
+	GENE_G(cache_easy_evicted) = 0;
 	/* [GENE_FEATURE:2026-08-07 F1-7b] slow_query_ms comes from php.ini ��
 	 * do NOT zero it here (same rule as cache_easy_ttl). */
 	GENE_G(db_slow_query_count) = 0;
@@ -1792,6 +1793,9 @@ PHP_RINIT_FUNCTION(gene) {
  */
 PHP_RSHUTDOWN_FUNCTION(gene) {
 	php_gene_close_request_globals();
+	/* [GENE_FIX:2026-12-02] log_keep_open streams are request-allocated
+	 * resources: close them before zend_close_rsrc_list() frees them. */
+	gene_log_shutdown_streams();
 	return SUCCESS; // @suppress("Symbol is not resolved")
 }
 /* }}} */

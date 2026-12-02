@@ -534,6 +534,7 @@ HashTable *validate_ext;
  * Populated from php.ini — do NOT zero in php_gene_init_globals. */
 zend_long cache_easy_ttl;
 zend_ulong cache_easy_expired;
+	zend_ulong cache_easy_evicted;
 /* [GENE_FEATURE:2026-08-07 F1-7b] Slow-query telemetry. slow_query_ms comes
  * from php.ini (gene.slow_query_ms, milliseconds, 0 = disabled) — do NOT
  * zero in php_gene_init_globals. When enabled, gene_pdo_exec /

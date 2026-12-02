@@ -66,8 +66,16 @@ struct _filenode {
 	zend_long stime;
 	zend_long ftime;
 	zend_long validity;
+	zend_long fmtime;   /* mtime of the last failed import, -1 = none */
+	zend_long ftry;     /* time of the last failed import attempt */
 	int status;
 };
+
+/* cache_easy (Application::load) bounds: max entries and eviction budget per insert. */
+#define GENE_FILE_CACHE_EASY_MAX    4096
+#define GENE_FILE_CACHE_EASY_SWEEP  64
+/* minimum seconds between re-import attempts of a path whose mtime is unchanged since a failure */
+#define GENE_FILE_CACHE_EASY_RETRY  5
 
 typedef struct _filenode filenode;
 
@@ -103,8 +111,13 @@ int gene_memory_del(char *keyString, size_t keyString_len);
 /* [GENE_SEC:2026-11-01 R2] Memory::incr core: ttl applies on creation
  * (fresh/expired key); used by Gene\Throttle's allocation-free fast path. */
 zend_long gene_memory_incr_ttl(zval *self, zend_string *keyString, zend_long step, zend_long ttl, zend_bool *ok);
-void file_cache_set_val(char *val, size_t keyString_len, zend_long times, zend_long validity);
-filenode * file_cache_get_easy(char *keyString, size_t keyString_len);
+void gene_file_cache_easy_dtor(zval *zv);
+bool file_cache_easy_snapshot(const char *key, size_t len, filenode *out);
+bool file_cache_easy_claim(const char *key, size_t len, zend_long now, zend_long validity, filenode *out);
+bool file_cache_easy_insert(const char *key, size_t len, const filenode *n);
+void file_cache_easy_commit(const char *key, size_t len, zend_long ftime, zend_long fmtime, zend_long ftry);
+void file_cache_easy_release(const char *key, size_t len);
+bool file_cache_easy_expire(const char *key, size_t len, zend_long now, zend_long ttl);
 
 void gene_memory_hash_copy_local(HashTable *target, HashTable *source);
 zval * gene_memory_zval_local(zval *dst, zval *source);

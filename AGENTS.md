@@ -191,3 +191,9 @@ D:\wampServer-php8.1_x64_nts\bin\php.exe -n -d extension_dir=D:\wampServer-php8.
 - 设置 `GENE_DEMO_LOCAL=1` 后，`config.ini.php` 将数据库切换为 `demo/database/gene_demo.db`（由 `demo/database/init_sqlite.php` 幂等初始化），并将 session driver 和 cache hook 切换为 `localStore`。
 - `Ext\LocalStore` 封装 `Gene\Memory`：数组 key 使用 `mget`，并补充 `delete` 别名；Swoole 入口仅创建 `dbPool`。
 - `linux_swoole_verify.sh --demo` 使用该模式验证 `/healthz`、`/metrics` 和 wrk；web 阶段固定运行仓库内 `demo/`，不依赖外部应用。profile 说明见 `tools/acceptance/README.md`。
+
+### Application::load / Pool / Log 资源
+
+- `load_file()` 仅在导入成功后提交 mtime；失败按 mtime 变化或 5s 节流重试，warning 每个失败 mtime 一次。`cache_easy` 节点不得以裸指针带出缓存锁，走 `file_cache_easy_*` 按键重查 API；表上限 4096（回归：`ConfigLoadTest.php`）。
+- 连接池巡检（`recycleIdle`/`healthCheck`）使用底部游标遍历，不得改回 pop-check-push 栈顶（会重复探活同一连接）。
+- `log_keep_open` 句柄表持有请求级 stream，须在 RSHUTDOWN 销毁；上限 64。
