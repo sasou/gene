@@ -113,6 +113,23 @@ F:\php-sdk-2.8.4\phpsdk-vs16-x64.bat -t task.bat
 - Windwos下需要保持src/*.c,*.h 为 UTF-8 with BOM编码，不然会出现warnings。
 - 部署前确认 WampServer 的 httpd/php-cgi 未锁定旧 DLL，再执行覆盖。
 
+#### PHP 8.6 构建环境（2026-12-03 验证）
+
+| 项目 | 路径/配置 |
+|------|-----------|
+| PHP 源码树 | `F:\php_src\php-8.6.0-src`（NTS x64），`ext\gene` 同样是指向 `src/` 的 Junction |
+| 构建产物 | `x64\Release\` 下 `php.exe`/`php-cgi.exe`/`php_gene.dll`/`php_pdo_sqlite.dll` |
+| configure | `--disable-all --enable-cli --enable-cgi --disable-zts --enable-ctype --enable-pdo --with-pdo-sqlite=shared --enable-gene=shared` |
+| sqlite 依赖 | `F:\php_src\deps\`（configure 探测 `..\deps`）：`lib\libsqlite3_a.lib` 为 sqlite amalgamation 3.54.1 本机 vs17 静态编译（`/MD /DSQLITE_ENABLE_COLUMN_METADATA`），头文件在 `include\` |
+
+- **工具链警示**：php.net 官方 8.6 二进制全部为 **vs18**（Visual Studio 2026）。PHP 模块构建 ID 含编译器标识且严格匹配——本机 vs17（VS2022）产物**不能**加载进官方 vs18 二进制，反之亦然。本机验证用自举 vs17 全套（php.exe + pdo_sqlite + gene 同工具链）完成；面向官方二进制的 Windows 发布构建必须安装 VS2026 并用 `phpsdk-vs18-x64.bat`（本机 `C:\Program Files\Microsoft Visual Studio\18` 目前只是空目录，VS2026 未安装）。
+- 8.6 回归命令（全部使用树内产物，无需外部 PHP）：
+
+```bat
+set GENE_TEST_PHP_ARGS=-n -d extension=F:\php_src\php-8.6.0-src\x64\Release\php_pdo_sqlite.dll -d extension=F:\php_src\php-8.6.0-src\x64\Release\php_gene.dll
+F:\php_src\php-8.6.0-src\x64\Release\php.exe %GENE_TEST_PHP_ARGS% test\TestRunner.php
+```
+
 ## 验证与测试
 
 | 范围 | 入口 |

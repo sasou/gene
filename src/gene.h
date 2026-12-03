@@ -120,6 +120,16 @@ static inline uint64_t gene_hrtime(void) {
 #endif
 }
 
+/* PHP 8.6 removed INI_BOOL()/INI_INT()/INI_STR()/INI_FLT(); the sanctioned
+ * replacement is zend_ini_*_literal(). INI_BOOL("x") was (bool)zend_ini_long(),
+ * zend_ini_bool_literal() additionally accepts true/yes/on — both cover the
+ * 0/1 values opcache ships with, and NULL (unknown entry) is false either way. */
+#if PHP_VERSION_ID >= 80600
+#define GENE_INI_BOOL(name) zend_ini_bool_literal(name)
+#else
+#define GENE_INI_BOOL(name) INI_BOOL(name)
+#endif
+
 #define gene_object zend_object
  #define gene_strip_obj(o) Z_OBJ_P(o)
  

@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+### 🐘 PHP 8.6 适配
+
+- **`XtOffsetOf` → `offsetof`**（`db/pool.c`、`cache/redis_pool.c` 共 4 处）：PHP 8.6 移除了 `XtOffsetOf()` 别名；`offsetof` 为 C 标准写法，全版本等价。
+- **`INI_BOOL` → `GENE_INI_BOOL` 兼容宏**（`gene.h` 新增，`router/router.c` opcache 探测 2 处）：PHP 8.6 移除 `INI_STR/INI_INT/INI_FLT/INI_BOOL` 系列宏，8.6 走 `zend_ini_bool_literal()`（NULL 安全，语义覆盖 0/1 配置），旧版本保持 `INI_BOOL`。
+- **`zend_ini_string_ex` 返回值 const 化**（`tool/monitor.c` 4 处）：PHP 8.6 起返回 `const char *`，局部变量改为 `const char *` 消除 C4090 告警；旧版本 `char *` 向 const 隐式转换，全版本零告警。
+- **demo 用户态代码清理**：`Ext\Parsedown` 3 处隐式可空参数改显式 `?array`（8.4 起弃用），`Ext\Queue\Beanstalk` 11 处 `(integer)` 非规范类型转换改 `(int)`（8.6 起弃用）；`test/BenchmarkTest.php` 的 `is_double()` 改 `is_float()`（8.6 起弃用）。行为不变。
+- **其余 8.6 移除/变更项经盘点确认不受影响**：`zend_compile_string` 三参签名与 8.2+ 一致、`php_pcre_match_impl` 签名与 8.5 一致、`curl_share_init_persistent` 仍在、gene 未使用下划线流函数/`zval_dtor`/`ZVAL_IS_NULL`/`%p` 后跟字母数字的格式化串/session PS 钩子/`arg_info` 布局/`EG(in_autoload)` 等。
+- **验证**：PHP 8.6.0 x64 NTS（本机 vs17 自举构建 + sqlite/ctype）`TestRunner` 全量 **1241/1241 通过**（含 OrmTest 206、PerfV3 php-cgi 路由编译 22 项、DemoLoad sqlite 全链路）；PHP 8.1/8.5 回退编译零告警。Windows 分发注意：官方 php.net 8.6 二进制为 **vs18** 工具链，模块构建 ID 严格匹配——vs17 产物不能加载进官方二进制，面向官方二进制的 Windows 发布构建须使用 Visual Studio 2026。
+
 ## [6.2.9]
 
 ### 🔒 安全策略（http/policy.c）

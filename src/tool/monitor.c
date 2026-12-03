@@ -111,7 +111,7 @@ static void gene_monitor_collect_pools(zend_class_entry *pool_ce, const char *pr
 static void gene_monitor_sec_item(zval *arr, const char *ini, const char *recommended, int ok)
 {
 	zval item;
-	char *v = zend_ini_string_ex((char *) ini, strlen(ini), 0, NULL);
+	const char *v = zend_ini_string_ex(ini, strlen(ini), 0, NULL);
 	array_init_size(&item, 3);
 	add_assoc_string(&item, "value", v ? v : "");
 	add_assoc_string(&item, "recommended", (char *) recommended);
@@ -125,13 +125,13 @@ static void gene_monitor_sec_item(zval *arr, const char *ini, const char *recomm
 
 static int gene_monitor_ini_on(const char *ini)
 {
-	char *v = zend_ini_string_ex((char *) ini, strlen(ini), 0, NULL);
+	const char *v = zend_ini_string_ex(ini, strlen(ini), 0, NULL);
 	return v && (strcmp(v, "1") == 0 || strcasecmp(v, "on") == 0 || strcasecmp(v, "true") == 0);
 }
 
 static int gene_monitor_ini_empty(const char *ini)
 {
-	char *v = zend_ini_string_ex((char *) ini, strlen(ini), 0, NULL);
+	const char *v = zend_ini_string_ex(ini, strlen(ini), 0, NULL);
 	return !v || !*v;
 }
 
@@ -141,7 +141,7 @@ static int gene_monitor_ini_empty(const char *ini)
  * means deployment-dependent (review manually). Pure read.
  */
 PHP_METHOD(gene_monitor, security) {
-	char *ss;
+	const char *ss;
 	ZEND_PARSE_PARAMETERS_NONE();
 	array_init(return_value);
 	gene_monitor_sec_item(return_value, "gene.view_autoescape", "1", GENE_G(view_autoescape));

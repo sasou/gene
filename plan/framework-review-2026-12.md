@@ -55,6 +55,8 @@
 
 版本发布门槛：分别验证扩展编译、模块加载和行为，不复用跨 PHP 小版本或跨 NTS/ZTS 的 DLL/so。Linux FPM 与 Linux Swoole 单列；Swoole 至少覆盖 worker 重启、协程池借还及启用/禁用 `gene.swoole_getcid_capi` 两条分支（[`src/gene.c:117–146,195–225`](../src/gene.c#L117-L146)）。Windows CLI 冒烟、既有验收记录和本次静态比对都不能替代这套矩阵。
 
+**8.6 落地补记（2026-12-03）：** 已按本节路径完成适配。改动：`XtOffsetOf`→`offsetof`（4 处）、`INI_BOOL`→`GENE_INI_BOOL` 兼容宏（`zend_ini_bool_literal`，2 处）、`zend_ini_string_ex` const 化（monitor.c 4 处告警）；UPGRADING.INTERNALS 全量核对，其余移除项（下划线流函数、`zval_dtor`、`ZVAL_IS_NULL`、`%p` 格式化收紧、session PS 签名、`arg_info` 布局、`EG(in_autoload)` 等）gene 均未命中；`zend_compile_string`/`php_pcre_match_impl` 签名与 8.5 一致，`curl_share_init_persistent` 仍在。验证：本机 vs17 自举 PHP 8.6.0 x64 NTS 全套（含 ctype、pdo_sqlite、php-cgi）`TestRunner` **1241/1241 通过**；8.1（vs16）/8.5（vs17）回退编译零告警、加载冒烟正常。待办边界：Windows 官方二进制为 vs18 工具链，发布构建须 VS2026（构建 ID 严格匹配，详见根 `AGENTS.md`）；Linux FPM/Swoole 8.6 矩阵未验；x86 未构建。
+
 **实施顺序：** 先修复 `cache_easy` 所有权与加载状态提交，再修两池巡检和日志生命周期；最后以隔离基准决定请求与 HTTP 热路径优化是否值得合入。
 
 ## 5. 落地结果（2026-12-02）

@@ -527,7 +527,7 @@ class BenchmarkTest
             echo "✓ lap('db_query') returns: " . var_export($elapsed, true) . " ms\n";
 
             // Verify lap() returns a positive float
-            if (is_double($elapsed) && $elapsed > 0) {
+            if (is_float($elapsed) && $elapsed > 0) {
                 echo "✓ lap() returned a positive float\n";
             } else {
                 echo "✗ lap() did not return a positive float\n";

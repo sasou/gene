@@ -125,7 +125,7 @@ typedef struct _gene_redis_pool_object {
 static zend_object_handlers gene_redis_pool_handlers;
 
 static zend_always_inline gene_redis_pool_object *gene_rpool_from_obj(zend_object *obj) {
-	return (gene_redis_pool_object *)((char *)obj - XtOffsetOf(gene_redis_pool_object, std));
+	return (gene_redis_pool_object *)((char *)obj - offsetof(gene_redis_pool_object, std));
 }
 #define GENE_RPOOL_OBJ(zv) gene_rpool_from_obj(Z_OBJ_P(zv))
 
@@ -1865,7 +1865,7 @@ GENE_MINIT_FUNCTION(redis_pool)
     gene_redis_pool_ce = zend_register_internal_class_ex(&redis_pool_ce, NULL);
     gene_redis_pool_ce->create_object = gene_rpool_create_object;
     memcpy(&gene_redis_pool_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
-    gene_redis_pool_handlers.offset = XtOffsetOf(gene_redis_pool_object, std);
+    gene_redis_pool_handlers.offset = offsetof(gene_redis_pool_object, std);
     gene_redis_pool_handlers.free_obj = gene_rpool_free_object;
     gene_redis_pool_handlers.get_gc = gene_rpool_get_gc;
     gene_redis_pool_handlers.clone_obj = NULL;

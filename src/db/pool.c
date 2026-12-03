@@ -113,7 +113,7 @@ typedef struct _gene_pool_object {
 static zend_object_handlers gene_pool_handlers;
 
 static zend_always_inline gene_pool_object *gene_pool_from_obj(zend_object *obj) {
-	return (gene_pool_object *)((char *)obj - XtOffsetOf(gene_pool_object, std));
+	return (gene_pool_object *)((char *)obj - offsetof(gene_pool_object, std));
 }
 #define GENE_POOL_OBJ(zv) gene_pool_from_obj(Z_OBJ_P(zv))
 
@@ -1794,7 +1794,7 @@ PHP_METHOD(gene_pool, get)
      gene_pool_ce = zend_register_internal_class_ex(&gene_pool, NULL);
      gene_pool_ce->create_object = gene_pool_create_object;
     memcpy(&gene_pool_handlers, zend_get_std_object_handlers(), sizeof(zend_object_handlers));
-    gene_pool_handlers.offset = XtOffsetOf(gene_pool_object, std);
+    gene_pool_handlers.offset = offsetof(gene_pool_object, std);
     gene_pool_handlers.free_obj = gene_pool_free_object;
     gene_pool_handlers.get_gc = gene_pool_get_gc;
     gene_pool_handlers.clone_obj = NULL;

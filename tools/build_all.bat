@@ -24,7 +24,7 @@ if not "%~3"=="" (
 )
 if /i not "%VERSION%"=="all" (
     set "VALID_VERSION="
-    for %%V in (8.1 8.2 8.3 8.4 8.5) do if /i "%VERSION%"=="%%V" set "VALID_VERSION=1"
+    for %%V in (8.1 8.2 8.3 8.4 8.5 8.6) do if /i "%VERSION%"=="%%V" set "VALID_VERSION=1"
     if not defined VALID_VERSION (
         echo Invalid PHP version: %VERSION%
         goto :usage_error
@@ -57,6 +57,8 @@ rem 8.4 - vs17
 call :build x64 8.4 8.4.25 vs17
 rem 8.5 - vs17
 call :build x64 8.5 8.5.10 vs17
+rem 8.6 - vs17 locally (official binaries are vs18-only, see tools/README.md)
+call :build x64 8.6 8.6.0 vs17
 
 echo.
 echo ========================================
@@ -73,6 +75,8 @@ rem 8.4 - vs17
 call :build x86 8.4 8.4.25 vs17
 rem 8.5 - vs17
 call :build x86 8.5 8.5.10 vs17
+rem 8.6 - vs17 locally
+call :build x86 8.6 8.6.0 vs17
 
 echo.
 echo ========================================
@@ -116,7 +120,7 @@ if errorlevel 1 (
 exit /b 0
 
 :usage
-echo Usage: %~nx0 [all^|x64^|x86] [all^|8.1^|8.2^|8.3^|8.4^|8.5]
+echo Usage: %~nx0 [all^|x64^|x86] [all^|8.1^|8.2^|8.3^|8.4^|8.5^|8.6]
 echo Environment: PHP_SDK_ROOT, PHP_SRC_ROOT
 exit /b 0
 
