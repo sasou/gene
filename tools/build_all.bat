@@ -6,6 +6,13 @@ if not defined PHP_SRC_ROOT set "PHP_SRC_ROOT=F:\php_src"
 set "SDK=%PHP_SDK_ROOT%"
 set "TASK_X64=%~dp0task_build_x64.bat"
 set "TASK_X86=%~dp0task_build_x86.bat"
+rem PHP 8.6: vs17 = local bootstrap build; set GENE_PHP86_VS=vs18 for release builds
+rem that must load into official php.net (VS2026) binaries.
+if not defined GENE_PHP86_VS set "GENE_PHP86_VS=vs17"
+if /i not "%GENE_PHP86_VS%"=="vs17" if /i not "%GENE_PHP86_VS%"=="vs18" (
+    echo Invalid GENE_PHP86_VS: %GENE_PHP86_VS% ^(expected vs17 or vs18^)
+    exit /b 64
+)
 set "ARCH=%~1"
 set "VERSION=%~2"
 set /a FAILED=0, SUCCEEDED=0, SKIPPED=0
@@ -57,8 +64,8 @@ rem 8.4 - vs17
 call :build x64 8.4 8.4.25 vs17
 rem 8.5 - vs17
 call :build x64 8.5 8.5.10 vs17
-rem 8.6 - vs17 locally (official binaries are vs18-only, see tools/README.md)
-call :build x64 8.6 8.6.0 vs17
+rem 8.6 - GENE_PHP86_VS (official binaries are vs18-only, see tools/README.md)
+call :build x64 8.6 8.6.0 %GENE_PHP86_VS%
 
 echo.
 echo ========================================
@@ -75,8 +82,8 @@ rem 8.4 - vs17
 call :build x86 8.4 8.4.25 vs17
 rem 8.5 - vs17
 call :build x86 8.5 8.5.10 vs17
-rem 8.6 - vs17 locally
-call :build x86 8.6 8.6.0 vs17
+rem 8.6 - GENE_PHP86_VS
+call :build x86 8.6 8.6.0 %GENE_PHP86_VS%
 
 echo.
 echo ========================================
@@ -121,7 +128,7 @@ exit /b 0
 
 :usage
 echo Usage: %~nx0 [all^|x64^|x86] [all^|8.1^|8.2^|8.3^|8.4^|8.5^|8.6]
-echo Environment: PHP_SDK_ROOT, PHP_SRC_ROOT
+echo Environment: PHP_SDK_ROOT, PHP_SRC_ROOT, GENE_PHP86_VS ^(vs17 bootstrap ^| vs18 release^)
 exit /b 0
 
 :usage_error
