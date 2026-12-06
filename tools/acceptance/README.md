@@ -82,6 +82,34 @@ php -d gene.runtime_type=2 -d gene.log_keep_open=1 -d gene.log_reopen_interval=1
 
 池探针沿用 `GENE_MYSQL_*` / `GENE_REDIS_*` 环境变量。`RUN_LOG_ROTATION=0` 可跳过日志探针；关闭 V3 计划时不得跳过。
 
+## 2026-12-06 Swoole 运行时修复专项
+
+`linux_swoole_verify.sh` 现在固定追加以下运行时修复验收阶段（通用 soak 不会压到这些路径）：
+
+- `memory-ttl-runtime`（`swoole_memory_ttl_verify.php`）：写入 2s TTL 的唯一 `Memory::set` / `rateLimit` / `lock` 业务键后停写停读，先确认过期后未触发回收时数量仍未下降，再只通过后续新协程 ctx 分配触发时间驱动回收；再用约 900 个已删除 TTL 键制造墓碑密集哈希表，验证过期键最终清零且单波 ctx 分配耗时低于预算（默认 500ms，可用 `--max-wave-ms` 调整）。判据关注 `business_cache_items` 回到基线；波次耗时是防止无界扫描的工程预算，不是性能基准。
+- `dead-ctx-probe` / `dead-ctx-sweep`（`swoole_dead_ctx_verify.php`）：均以 `gene.swoole_auto_cleanup=0` 运行。probe 模式在高 `co_contexts_max` 下制造不 cleanup 的死协程，再用会 cleanup 的新协程触发增量探测，要求 `co_contexts_probe_reclaimed>0`、最终 `co_contexts_items=0` 且不触发全量 sweep；sweep 模式在低 `co_contexts_max=32` 下触发容量 sweep，要求 `co_contexts_sweep_count>0`、活动长协程数据不丢、最终驻留归零。
+- `readiness-runtime`（`swoole_readiness_verify.php`）：非协程上下文调用 `waitWorkerReady()` 必须快速返回并发出 not-ready warning；协程内延迟约 20ms 调用 `workerReady()`，等待方应按 1ms→50ms 指数退避在后续唤醒点返回，同时 heartbeat 协程继续运行，最后 ready 后再次等待必须接近零耗时。
+- `mysql-pool-overflow` / `redis-pool-overflow`（`swoole_pool_overflow_verify.php`，随 `--mysql` / `--redis` 启用）：以 `max=2`、`waitTimeout=0.2s` 占满连接池，分别验证显式 `maxOverflow=0` 全拒绝、`maxOverflow=1` 只允许 1 个溢出连接、默认缺省 `-1` 保持旧版无限溢出兼容；另用 `max=1,maxOverflow=0` 占住唯一连接后构造 `Gene\Db\Mysql` / `Gene\Cache\Redis` 驱动对象，必须抛出 `direct-connect fallback refused`，不得绕过上限直连。每个借用连接都执行 `SELECT 1` / `PING` 活性命令。
+
+单独运行示例（`GENE_TEST_PHP_ARGS` 可取 `environment.txt` 中同一次验收的扩展加载参数）：
+
+```bash
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 -d gene.swoole_auto_cleanup=0 \
+  tools/acceptance/swoole_memory_ttl_verify.php
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 -d gene.swoole_auto_cleanup=0 \
+  -d gene.co_contexts_max=4096 tools/acceptance/swoole_dead_ctx_verify.php --mode=probe
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 -d gene.swoole_auto_cleanup=0 \
+  -d gene.co_contexts_max=32 tools/acceptance/swoole_dead_ctx_verify.php --mode=sweep
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 \
+  tools/acceptance/swoole_readiness_verify.php
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 \
+  tools/acceptance/swoole_pool_overflow_verify.php --pool=db
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 \
+  tools/acceptance/swoole_pool_overflow_verify.php --pool=redis
+```
+
+`POOL_OVERFLOW_BORROWERS`、`POOL_OVERFLOW_WAIT_TIMEOUT` 与 `RUNTIME_FIX_TIMEOUT` 可在一键脚本中调整；输出文件分别为 `memory-ttl-runtime.json`、`dead-ctx-{probe,sweep}.json`、`readiness-runtime.json` 与 `*-pool-overflow.json`。
+
 ## Linux Swoole 一键验证
 
 在 **Linux** 上构建并跑隔离全测、四组 Swoole 开关矩阵、手动/自动 Context cleanup soak、入口适配验证。发布验收以 Linux 为准。

@@ -27,6 +27,9 @@ POOL_ITERATIONS="${POOL_ITERATIONS:-1000}"
 POOL_TIMEOUT="${POOL_TIMEOUT:-600}"
 POOL_LIFECYCLE_WORKERS="${POOL_LIFECYCLE_WORKERS:-32}"
 POOL_LIFECYCLE_ITERATIONS="${POOL_LIFECYCLE_ITERATIONS:-100}"
+POOL_OVERFLOW_BORROWERS="${POOL_OVERFLOW_BORROWERS:-6}"
+POOL_OVERFLOW_WAIT_TIMEOUT="${POOL_OVERFLOW_WAIT_TIMEOUT:-0.2}"
+RUNTIME_FIX_TIMEOUT="${RUNTIME_FIX_TIMEOUT:-120}"
 RUN_LOG_ROTATION="${RUN_LOG_ROTATION:-1}"
 WRK_THREADS="${WRK_THREADS:-8}"
 WRK_CONNECTIONS="${WRK_CONNECTIONS:-500}"
@@ -121,6 +124,8 @@ Useful tuning:
   CONTEXT_COROUTINES=100000 CONTEXT_CONCURRENCY=500
   POOL_MAX=32 POOL_COROUTINES=200 POOL_ITERATIONS=1000 POOL_TIMEOUT=600
   POOL_LIFECYCLE_WORKERS=32 POOL_LIFECYCLE_ITERATIONS=100
+  POOL_OVERFLOW_BORROWERS=6 POOL_OVERFLOW_WAIT_TIMEOUT=0.2
+  RUNTIME_FIX_TIMEOUT=120  Bound the 2026-12-06 runtime-fix acceptance stages
   RUN_LOG_ROTATION=0       Skip keep-open rename/copytruncate/abnormal-exit probes
   WRK_DURATION=10m WRK_CONNECTIONS=500 GENE_SWOOLE_WORKERS=4
   MATRIX_TIMEOUT=180 ENTRY_SOAK_TIMEOUT=900
@@ -487,6 +492,39 @@ run_logged context-auto "$OUT/context-auto.json" \
     --concurrency="$CONTEXT_CONCURRENCY" \
     --omit-cleanup-rate=1
 
+# 2026-12-06 runtime-fix acceptance: these stages intentionally exercise
+# paths that the generic soak does not cover (time-driven Memory TTL reclaim,
+# incremental dead-context probing without auto-cleanup, cap-triggered sweep,
+# and worker-readiness backoff/non-coroutine behavior).
+run_logged memory-ttl-runtime "$OUT/memory-ttl-runtime.json" \
+    run_timeout "$RUNTIME_FIX_TIMEOUT" "${PHP_CMD[@]}" \
+    -d gene.runtime_type=2 \
+    -d gene.swoole_auto_cleanup=0 \
+    "$GENE_REPO/tools/acceptance/swoole_memory_ttl_verify.php"
+
+run_logged dead-ctx-probe "$OUT/dead-ctx-probe.json" \
+    run_timeout "$RUNTIME_FIX_TIMEOUT" "${PHP_CMD[@]}" \
+    -d gene.runtime_type=2 \
+    -d gene.co_contexts_max=4096 \
+    -d gene.ctx_pool_max=512 \
+    -d gene.swoole_auto_cleanup=0 \
+    "$GENE_REPO/tools/acceptance/swoole_dead_ctx_verify.php" \
+    --mode=probe
+
+run_logged dead-ctx-sweep "$OUT/dead-ctx-sweep.json" \
+    run_timeout "$RUNTIME_FIX_TIMEOUT" "${PHP_CMD[@]}" \
+    -d gene.runtime_type=2 \
+    -d gene.co_contexts_max=32 \
+    -d gene.ctx_pool_max=512 \
+    -d gene.swoole_auto_cleanup=0 \
+    "$GENE_REPO/tools/acceptance/swoole_dead_ctx_verify.php" \
+    --mode=sweep
+
+run_logged readiness-runtime "$OUT/readiness-runtime.json" \
+    run_timeout "$RUNTIME_FIX_TIMEOUT" "${PHP_CMD[@]}" \
+    -d gene.runtime_type=2 \
+    "$GENE_REPO/tools/acceptance/swoole_readiness_verify.php"
+
 if ((RUN_LOG_ROTATION)); then
     run_logged log-rotation "$OUT/log-rotation.json" \
         run_timeout "$POOL_TIMEOUT" "${PHP_CMD[@]}" \
@@ -508,9 +546,15 @@ if ((RUN_REDIS_POOL)); then
         "$GENE_REPO/tools/acceptance/pool_lifecycle_verify.php" \
         --pool=redis --pool-max="$POOL_MAX" \
         --workers="$POOL_LIFECYCLE_WORKERS" --iterations="$POOL_LIFECYCLE_ITERATIONS"
+    run_logged redis-pool-overflow "$OUT/redis-pool-overflow.json" \
+        run_timeout "$RUNTIME_FIX_TIMEOUT" "${PHP_CMD[@]}" -d gene.runtime_type=2 \
+        "$GENE_REPO/tools/acceptance/swoole_pool_overflow_verify.php" \
+        --pool=redis --borrowers="$POOL_OVERFLOW_BORROWERS" \
+        --wait-timeout="$POOL_OVERFLOW_WAIT_TIMEOUT"
 else
     record redis-pool SKIP 0
     record redis-pool-lifecycle SKIP 0
+    record redis-pool-overflow SKIP 0
 fi
 
 if ((RUN_MYSQL_POOL)); then
@@ -524,12 +568,18 @@ if ((RUN_MYSQL_POOL)); then
         "$GENE_REPO/tools/acceptance/pool_lifecycle_verify.php" \
         --pool=db --pool-max="$POOL_MAX" \
         --workers="$POOL_LIFECYCLE_WORKERS" --iterations="$POOL_LIFECYCLE_ITERATIONS"
+    run_logged mysql-pool-overflow "$OUT/mysql-pool-overflow.json" \
+        run_timeout "$RUNTIME_FIX_TIMEOUT" "${PHP_CMD[@]}" -d gene.runtime_type=2 \
+        "$GENE_REPO/tools/acceptance/swoole_pool_overflow_verify.php" \
+        --pool=db --borrowers="$POOL_OVERFLOW_BORROWERS" \
+        --wait-timeout="$POOL_OVERFLOW_WAIT_TIMEOUT"
     run_logged tx-hygiene "$OUT/tx-leak-pool.log" \
         run_timeout "$POOL_TIMEOUT" "${PHP_CMD[@]}" -d gene.runtime_type=2 \
         "$GENE_REPO/audit/repro/tx_leak_pool.php"
 else
     record mysql-pool SKIP 0
     record mysql-pool-lifecycle SKIP 0
+    record mysql-pool-overflow SKIP 0
     record tx-hygiene SKIP 0
 fi
 
