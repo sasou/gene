@@ -138,6 +138,10 @@ Swoole\Coroutine\run(static function () use ($keyCount, $tombstoneCount, $maxWav
                 $memory->rateLimit('runtime_ttl_tomb_rate_' . $i, 1, 60);
             }
         }
+        // Zend hash deletes trim trailing UNDEF slots back off nNumUsed, so a
+        // live sentinel after the tombstone range is required to keep them.
+        $memory->set('runtime_ttl_tomb_sentinel', 1);
+        $tombBaseline++;
         for ($i = 0; $i < $tombstoneCount; $i++) {
             $memory->del($i % 2 === 0 ? 'runtime_ttl_tomb_set_' . $i : 'runtime_ttl_tomb_rate_' . $i);
         }

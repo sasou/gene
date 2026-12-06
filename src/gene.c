@@ -1216,7 +1216,16 @@ gene_request_context *gene_request_ctx_slow(void) {
 	 * as long as we haven't yielded. This skips the Swoole getcid() PHP call entirely
 	 * for every GENE_REQ() access inside a non-yielding C call chain (the common case). */
 	if (EXPECTED(GENE_G(current_ctx) != NULL && GENE_G(current_vm_stack) == (void *)EG(vm_stack))) {
-		return GENE_G(current_ctx);
+		/* [GENE_FIX:2026-12-06] A coroutine that exits without cleanup leaves
+		 * current_vm_stack pointing at its freed stack; the next new coroutine
+		 * commonly receives the same address and would silently inherit the
+		 * dead coroutine's ctx (later reclaimed by probe/sweep). Confirm the
+		 * cid via the few-ns C-API when available. */
+		if (EXPECTED(gene_swoole_getcid_capi == NULL
+				|| (zend_long)gene_swoole_getcid_capi() == GENE_G(current_cid)
+				|| GENE_G(current_cid) == -2)) {
+			return GENE_G(current_ctx);
+		}
 	}
 	/* Slow path: resolve coroutine id via Swoole */
 	cid = gene_get_coroutine_id();
