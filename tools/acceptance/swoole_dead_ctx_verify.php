@@ -121,7 +121,10 @@ Swoole\Coroutine\run(static function () use (
                 }
             });
 
-            $batchSize = 24;
+            // Batches must exceed co_contexts_max with simultaneously live
+            // coroutines: the incremental probe otherwise keeps the table
+            // below the cap and the sweep path is never reached.
+            $batchSize = max(48, (int) ini_get('gene.co_contexts_max') + 16);
             for ($offset = 0; $offset < $leakers; $offset += $batchSize) {
                 ctx_spawn_batch($offset, min($batchSize, $leakers - $offset), false, true, 0.002, $isolationFailures);
                 Swoole\Coroutine::sleep(0.01);
