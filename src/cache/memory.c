@@ -714,28 +714,29 @@ static void gene_cache_lru_remove_nolock(const char *keyString, size_t keyString
 static void gene_memory_expiry_sweep_nolock(void) {
 	HashTable *expiry = GENE_MEMORY_EXPIRY_TABLE();
 	zend_string *keys[GENE_MEMORY_EXPIRY_SWEEP_BATCH];
-	uint32_t n = 0, visited = 0, total;
+	uint32_t n = 0, visited = 0, used, idx;
 	HashPosition *cursor;
 	zend_string *k;
 	zend_ulong h;
 	zval *zv;
 	zend_long now;
-	if (!expiry || (total = zend_hash_num_elements(expiry)) == 0) {
+	if (!expiry || zend_hash_num_elements(expiry) == 0) {
 		return;
 	}
+	used = expiry->nNumUsed;
 	cursor = &GENE_G(memory_expiry_sweep_pos)[GENE_MEMORY_IS_BUSINESS() ? 1 : 0];
 	now = (zend_long)time(NULL);
-	while (visited < GENE_MEMORY_EXPIRY_SWEEP_VISIT && visited < total) {
-		if (zend_hash_get_current_key_type_ex(expiry, cursor) == HASH_KEY_NON_EXISTENT) {
-			zend_hash_internal_pointer_reset_ex(expiry, cursor);
+	/* Budget counts raw slots (live + deleted), capped at one full lap. */
+	while (visited < GENE_MEMORY_EXPIRY_SWEEP_VISIT && visited < used) {
+		if (*cursor >= used) {
+			*cursor = 0;
 		}
+		idx = (*cursor)++;
 		visited++;
-		if (zend_hash_get_current_key_ex(expiry, &k, &h, cursor) == HASH_KEY_IS_STRING
-				&& (zv = zend_hash_get_current_data_ex(expiry, cursor)) != NULL
+		if (gene_ht_slot(expiry, idx, &k, &h, &zv) && k
 				&& Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) <= now) {
 			keys[n++] = zend_string_copy(k);
 		}
-		zend_hash_move_forward_ex(expiry, cursor);
 		if (n == GENE_MEMORY_EXPIRY_SWEEP_BATCH) {
 			break;
 		}

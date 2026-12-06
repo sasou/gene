@@ -966,7 +966,9 @@ PHP_METHOD(gene_pool, get)
                     pool_decrement_count_unchecked(self);
                     RETURN_NULL();
                 }
-                if (overflow_cap >= 0 && reserved > pool_get_max(self) + overflow_cap) {
+                zend_long cap_max = pool_get_max(self);
+                /* reserved - max avoids signed overflow of max + maxOverflow. */
+                if (overflow_cap >= 0 && reserved > cap_max && reserved - cap_max > overflow_cap) {
                     pool_decrement_count_unchecked(self);
                     php_error_docref(NULL, E_WARNING,
                         "Gene\\Pool: pool exhausted (max=%ld, maxOverflow=%ld), overflow rejected",
@@ -1731,6 +1733,20 @@ PHP_METHOD(gene_pool, get)
              return 1;
          }
          if (!Z_ISUNDEF(pdo_obj)) zval_ptr_dtor(&pdo_obj);
+         /* [GENE_FIX:2026-12-06] A pending exception or an explicit
+          * maxOverflow cap means the pool refused/failed the borrow: report
+          * it as handled (with an exception) instead of letting the driver
+          * fall back to an unpooled direct connection, which would bypass
+          * the cap exactly when the upstream is overloaded. */
+         if (EG(exception) || (!pool_is_closed(&pool_obj) && pool_get_max_overflow(&pool_obj) >= 0)) {
+             if (!EG(exception)) {
+                 zend_throw_exception_ex(NULL, 0,
+                     "Gene\\Pool '%s': no connection available (maxOverflow cap reached), direct-connect fallback refused",
+                     Z_STRVAL_P(pool_name));
+             }
+             zval_ptr_dtor(&pool_obj);
+             return 1;
+         }
      }
      zval_ptr_dtor(&pool_obj);
      return 0;

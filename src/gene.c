@@ -1111,29 +1111,36 @@ void gene_co_contexts_sweep(void) {
  * cleanup(true) (and with auto-cleanup off) are thus reclaimed round-robin at
  * O(1) cost per allocation instead of lingering until the cap is reached. */
 #define GENE_CO_PROBE_BUDGET 4
+#define GENE_CO_PROBE_SLOTS 16
 static void gene_co_contexts_probe(void) {
 	HashTable *ht = GENE_G(co_contexts);
 	zend_ulong victims[GENE_CO_PROBE_BUDGET];
-	uint32_t n = 0, visited = 0, total, i;
+	uint32_t n = 0, probed = 0, visited = 0, used, idx, i;
 	zend_ulong cur_cid, h;
 	zend_string *skey;
+	zval *zv;
 	HashPosition pos;
-	if (!ht || (total = zend_hash_num_elements(ht)) == 0 || !gene_swoole_co_exists_resolve()) {
+	if (!ht || zend_hash_num_elements(ht) == 0 || !gene_swoole_co_exists_resolve()) {
 		return;
 	}
+	used = ht->nNumUsed;
 	cur_cid = (GENE_G(current_cid) >= 0) ? (zend_ulong)GENE_G(current_cid) : ~(zend_ulong)0;
-	/* HashPosition API: co_contexts may be packed (sequential cids). */
+	/* Raw-slot cursor (gene_ht_slot handles packed tables): at most
+	 * GENE_CO_PROBE_SLOTS slots touched and GENE_CO_PROBE_BUDGET liveness
+	 * probes per allocation, so the cost is O(1) even on sparse tables. */
 	pos = GENE_G(co_contexts_probe_pos);
-	while (visited < GENE_CO_PROBE_BUDGET && visited < total) {
-		if (zend_hash_get_current_key_type_ex(ht, &pos) == HASH_KEY_NON_EXISTENT) {
-			zend_hash_internal_pointer_reset_ex(ht, &pos);
+	while (probed < GENE_CO_PROBE_BUDGET && visited < GENE_CO_PROBE_SLOTS && visited < used) {
+		if (pos >= used) {
+			pos = 0;
 		}
+		idx = pos++;
 		visited++;
-		if (zend_hash_get_current_key_ex(ht, &skey, &h, &pos) == HASH_KEY_IS_LONG
-				&& h != cur_cid && gene_swoole_co_exists((zend_long)h) == 0) {
-			victims[n++] = h;
+		if (gene_ht_slot(ht, idx, &skey, &h, &zv) && !skey && h != cur_cid) {
+			probed++;
+			if (gene_swoole_co_exists((zend_long)h) == 0) {
+				victims[n++] = h;
+			}
 		}
-		zend_hash_move_forward_ex(ht, &pos);
 	}
 	GENE_G(co_contexts_probe_pos) = pos;
 	for (i = 0; i < n; i++) {

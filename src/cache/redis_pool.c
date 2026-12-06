@@ -1382,7 +1382,9 @@ PHP_METHOD(gene_redis_pool, get)
                     rpool_decrement_count_unchecked(self);
                     RETURN_NULL();
                 }
-                if (overflow_cap >= 0 && reserved > rpool_get_max(self) + overflow_cap) {
+                zend_long cap_max = rpool_get_max(self);
+                /* reserved - max avoids signed overflow of max + maxOverflow. */
+                if (overflow_cap >= 0 && reserved > cap_max && reserved - cap_max > overflow_cap) {
                     rpool_decrement_count_unchecked(self);
                     php_error_docref(NULL, E_WARNING,
                         "Gene\\Cache\\RedisPool: pool exhausted "
@@ -1793,6 +1795,18 @@ bool gene_redis_pool_get(zend_class_entry *redis_ce, zval *self, zval *config,
             return 1;
         }
         zval_ptr_dtor(&redis_conn);
+        /* [GENE_FIX:2026-12-06] Same rule as gene_pool_get_pdo: a refused
+         * borrow under an explicit maxOverflow cap (or a pending exception)
+         * must not fall back to an unpooled direct connection. */
+        if (EG(exception) || (!rpool_is_closed(&pool_obj) && rpool_get_max_overflow(&pool_obj) >= 0)) {
+            if (!EG(exception)) {
+                zend_throw_exception_ex(NULL, 0,
+                    "Gene\\Cache\\RedisPool '%s': no connection available (maxOverflow cap reached), direct-connect fallback refused",
+                    Z_STRVAL_P(pool_name));
+            }
+            zval_ptr_dtor(&pool_obj);
+            return 1;
+        }
     }
     zval_ptr_dtor(&pool_obj);
     return 0;

@@ -765,6 +765,37 @@ void gene_build_url(zval *return_value, const char *path_str, size_t path_len, c
 void gene_get_path(zval *return_value, zend_bool without_lang);
 void gene_get_router_uri(zval *return_value);
 
+/* [GENE_FIX:2026-12-06] Read one raw hash slot (live or deleted). Bounded
+ * scanners advance their own cursor slot by slot so the budget counts every
+ * slot touched; the HashPosition API skips runs of deleted slots inside a
+ * single call and would make "N entries per pass" unbounded on sparse tables.
+ * Handles PHP 8.2+ packed tables (zval array, no Bucket). Caller ensures
+ * idx < ht->nNumUsed. Returns 1 for a live slot. */
+static zend_always_inline int gene_ht_slot(HashTable *ht, uint32_t idx,
+		zend_string **key, zend_ulong *h, zval **zv) {
+	Bucket *p;
+#if PHP_VERSION_ID >= 80200
+	if (HT_IS_PACKED(ht)) {
+		zval *z = ht->arPacked + idx;
+		if (Z_ISUNDEF_P(z)) {
+			return 0;
+		}
+		*key = NULL;
+		*h = idx;
+		*zv = z;
+		return 1;
+	}
+#endif
+	p = ht->arData + idx;
+	if (Z_ISUNDEF(p->val)) {
+		return 0;
+	}
+	*key = p->key;
+	*h = p->h;
+	*zv = &p->val;
+	return 1;
+}
+
 #endif	/* PHP_GENE_H */
  
 /*

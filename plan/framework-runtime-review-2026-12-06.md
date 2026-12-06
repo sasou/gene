@@ -61,3 +61,12 @@
 - TestRunner 除环境原因外全部通过。环境原因有两个：树内 php.exe 没有 pdo_sqlite，影响 OrmTest/DemoLoadTest；没有 ctype，影响 RouterTest 中 1 项。两者与本次改动无关。
 - 新增 `LifecycleTest::testMemoryRateLimitTtlReclaim`：64 个 1 s 窗口的 rateLimit 键过期后，再插入 64 个新键，业务区项数保持 68，说明过期项已被回收（修复前会涨到 132）。
 - 池溢出上限、ctx 探测和 readiness 退避依赖 Swoole，本机无法运行，仍需按上文各条“验证”在 Linux Swoole 上实测。
+## 复审补丁（2026-12-06，二次）
+
+复核首轮修复，发现三处问题，均已修正：
+
+- **驱动层直连绕过 `maxOverflow`**：`gene_pool_get_pdo`（MySQL/PgSQL/MSSQL）和 `gene_redis_pool_get`（Redis）在 `get()` 返回 `null` 后会回退到直连，池上限因此失效。现在：如果借用失败时已有挂起的异常，或者池未关闭且显式设置了 `maxOverflow>=0`，助手会抛异常并返回“已处理”，不再直连。默认 `-1` 时保持原有回退行为。
+- **扫描预算不计墓碑**：`HashPosition` 的 `move_forward_ex` 和 `get_current_*_ex` 会在单次调用内跳过连续的已删除槽，所以“256 项 / 4 项”并不限制实际访问量。新增 `gene_ht_slot()`（`gene.h`，兼容 PHP 8.2+ packed 的 `arPacked`），改用原始槽位游标；预算计入每个访问到的槽，并且每轮最多走一圈 `nNumUsed`。Memory 每轮最多访问 256 个槽；ctx 探测每次最多访问 16 个槽、做 4 次 `Coroutine::exists`。
+- **`max + maxOverflow` 有符号溢出**：改为 `reserved > max && reserved - max > maxOverflow`。
+
+验证：Windows PHP 8.1 NTS x64 重新编译，0 warning；TestRunner 1058/1068，失败项仍为环境缺少 ctype/pdo_sqlite 导致的 10 项，与基线相同。驱动层拒绝路径和 ctx 探测仍需在 Linux Swoole 上实测。
