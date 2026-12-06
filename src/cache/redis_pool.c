@@ -602,6 +602,15 @@ static double rpool_get_wait_timeout(zval *self)
     return 3.0;
 }
 
+/* maxOverflow < 0 keeps the legacy unbounded overflow; >= 0 caps extra
+ * connections created after waitTimeout at max + maxOverflow. */
+static zend_long rpool_get_max_overflow(zval *self)
+{
+    zval *v = zend_read_property(gene_redis_pool_ce, gene_strip_obj(self),
+                                  ZEND_STRL(GENE_REDIS_POOL_PROPERTY_MAX_OVERFLOW), 1, NULL);
+    return (v && Z_TYPE_P(v) == IS_LONG) ? Z_LVAL_P(v) : -1;
+}
+
 static void rpool_increment_count(zval *self)
 {
     zval *atomic = zend_read_property(gene_redis_pool_ce, gene_strip_obj(self),
@@ -882,6 +891,9 @@ PHP_METHOD(gene_redis_pool, __construct)
         wait_val = 3.0;
     }
 
+    zval *ovf_zv = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("maxOverflow"));
+    zend_long overflow_val = (ovf_zv && Z_TYPE_P(ovf_zv) == IS_LONG) ? Z_LVAL_P(ovf_zv) : -1;
+
     if (min_val < 0)       min_val = 0;
     if (max_val < 1)       max_val = 1;
     if (min_val > max_val) min_val = max_val;
@@ -897,6 +909,8 @@ PHP_METHOD(gene_redis_pool, __construct)
                                ZEND_STRL(GENE_REDIS_POOL_PROPERTY_IDLE_TIME), idle_val);
     zend_update_property_double(gene_redis_pool_ce, gene_strip_obj(self),
                                  ZEND_STRL(GENE_REDIS_POOL_PROPERTY_WAIT_TIME), wait_val);
+    zend_update_property_long(gene_redis_pool_ce, gene_strip_obj(self),
+                               ZEND_STRL(GENE_REDIS_POOL_PROPERTY_MAX_OVERFLOW), overflow_val);
 
     /* Swoole\Atomic for thread-safe connection counting */
     {
@@ -1126,6 +1140,10 @@ PHP_METHOD(gene_redis_pool, create)
         add_assoc_long(&merged_config,   "max",         max_val);
         add_assoc_long(&merged_config,   "idleTimeout", idle_val);
         add_assoc_double(&merged_config, "waitTimeout", wait_val);
+        if (options && (opt = zend_hash_str_find(Z_ARRVAL_P(options), ZEND_STRL("maxOverflow"))) &&
+            Z_TYPE_P(opt) == IS_LONG) {
+            add_assoc_long(&merged_config, "maxOverflow", Z_LVAL_P(opt));
+        }
     }
 
     /* Get or initialise the static instances registry */
@@ -1357,10 +1375,21 @@ PHP_METHOD(gene_redis_pool, get)
             if (rpool_is_closed(self)) {
                 RETURN_NULL();
             }
-            rpool_increment_count(self);
-            if (rpool_is_closed(self)) {
-                rpool_decrement_count_unchecked(self);
-                RETURN_NULL();
+            {
+                zend_long overflow_cap = rpool_get_max_overflow(self);
+                zend_long reserved = rpool_increment_count_get(self);
+                if (rpool_is_closed(self)) {
+                    rpool_decrement_count_unchecked(self);
+                    RETURN_NULL();
+                }
+                if (overflow_cap >= 0 && reserved > rpool_get_max(self) + overflow_cap) {
+                    rpool_decrement_count_unchecked(self);
+                    php_error_docref(NULL, E_WARNING,
+                        "Gene\\Cache\\RedisPool: pool exhausted "
+                        "(max=%ld, maxOverflow=%ld), overflow rejected",
+                        (long)rpool_get_max(self), (long)overflow_cap);
+                    RETURN_NULL();
+                }
             }
             {
                 zval overflow;
@@ -1886,6 +1915,8 @@ GENE_MINIT_FUNCTION(redis_pool)
         ZEND_STRL(GENE_REDIS_POOL_PROPERTY_IDLE_TIME), 60, ZEND_ACC_PROTECTED);
     zend_declare_property_double(gene_redis_pool_ce,
         ZEND_STRL(GENE_REDIS_POOL_PROPERTY_WAIT_TIME), 3.0, ZEND_ACC_PROTECTED);
+    zend_declare_property_long(gene_redis_pool_ce,
+        ZEND_STRL(GENE_REDIS_POOL_PROPERTY_MAX_OVERFLOW), -1, ZEND_ACC_PROTECTED);
     zend_declare_property_null(gene_redis_pool_ce,
         ZEND_STRL(GENE_REDIS_POOL_PROPERTY_COUNT),     ZEND_ACC_PROTECTED);
     zend_declare_property_long(gene_redis_pool_ce,

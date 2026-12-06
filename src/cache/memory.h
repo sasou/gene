@@ -83,6 +83,7 @@ extern zend_class_entry *gene_memory_ce;
 
 void gene_memory_init();
 int gene_memory_write_allowed(const char *op);
+void gene_memory_expiry_reclaim(void);
 void gene_hash_destroy(HashTable *ht);
 /* [GENE_MEM:2026-06-19 M1] Free the Gene\Cache business-partition LRU tracking
  * set (and its persistent key copies). Safe no-op when tracking is inactive. */

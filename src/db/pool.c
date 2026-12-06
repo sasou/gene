@@ -680,6 +680,13 @@ static void pool_start_idle_recycler(zval *self)
      if (wt && Z_TYPE_P(wt) == IS_LONG) return (double)Z_LVAL_P(wt);
      return 3.0;
  }
+
+/* maxOverflow < 0 keeps the legacy unbounded overflow; >= 0 caps extra
+ * connections created after waitTimeout at max + maxOverflow. */
+static zend_long pool_get_max_overflow(zval *self) {
+    zval *v = zend_read_property(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_MAX_OVERFLOW), 1, NULL);
+    return (v && Z_TYPE_P(v) == IS_LONG) ? Z_LVAL_P(v) : -1;
+}
   
 static void pool_increment_count(zval *self) {
     zval *atomic = zend_read_property(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_COUNT), 1, NULL);
@@ -952,10 +959,20 @@ PHP_METHOD(gene_pool, get)
             if (pool_is_closed(self)) {
                 RETURN_NULL();
             }
-            pool_increment_count(self);
-            if (pool_is_closed(self)) {
-                pool_decrement_count_unchecked(self);
-                RETURN_NULL();
+            {
+                zend_long overflow_cap = pool_get_max_overflow(self);
+                zend_long reserved = pool_increment_count_get(self);
+                if (pool_is_closed(self)) {
+                    pool_decrement_count_unchecked(self);
+                    RETURN_NULL();
+                }
+                if (overflow_cap >= 0 && reserved > pool_get_max(self) + overflow_cap) {
+                    pool_decrement_count_unchecked(self);
+                    php_error_docref(NULL, E_WARNING,
+                        "Gene\\Pool: pool exhausted (max=%ld, maxOverflow=%ld), overflow rejected",
+                        (long)pool_get_max(self), (long)overflow_cap);
+                    RETURN_NULL();
+                }
             }
             {
                 zval overflow_conn;
@@ -1377,6 +1394,12 @@ PHP_METHOD(gene_pool, get)
          idle_time = Z_LVAL_P(opt_idle);
      }
 
+     zend_long max_overflow = -1;
+     zval *opt_overflow = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("maxOverflow"));
+     if (opt_overflow && Z_TYPE_P(opt_overflow) == IS_LONG) {
+         max_overflow = Z_LVAL_P(opt_overflow);
+     }
+
      zval *opt_wait = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("waitTimeout"));
      if (opt_wait) {
          if (Z_TYPE_P(opt_wait) == IS_DOUBLE) {
@@ -1432,6 +1455,7 @@ PHP_METHOD(gene_pool, get)
      zend_update_property_long(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_MAX), max);
      zend_update_property_long(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_IDLE_TIME), idle_time);
      zend_update_property_double(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_WAIT_TIME), wait_time);
+     zend_update_property_long(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_MAX_OVERFLOW), max_overflow);
      zend_update_property_long(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_TIMER_ID), 0);
      zend_update_property_bool(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_CLOSED), 0);
      zend_update_property_long(gene_pool_ce, gene_strip_obj(self), ZEND_STRL(GENE_POOL_PROPERTY_CREATOR_PID), pool_current_pid());
@@ -1494,6 +1518,10 @@ PHP_METHOD(gene_pool, get)
         if ((opt = zend_hash_str_find(Z_ARRVAL_P(options), ZEND_STRL("waitTimeout"))) != NULL) {
             Z_TRY_ADDREF_P(opt);
             add_assoc_zval(&pool_config, "waitTimeout", opt);
+        }
+        if ((opt = zend_hash_str_find(Z_ARRVAL_P(options), ZEND_STRL("maxOverflow"))) != NULL) {
+            Z_TRY_ADDREF_P(opt);
+            add_assoc_zval(&pool_config, "maxOverflow", opt);
         }
     }
 
@@ -1809,6 +1837,7 @@ PHP_METHOD(gene_pool, get)
      zend_declare_property_long(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_MAX), 64, ZEND_ACC_PROTECTED);
      zend_declare_property_long(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_IDLE_TIME), 60, ZEND_ACC_PROTECTED);
      zend_declare_property_double(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_WAIT_TIME), 3.0, ZEND_ACC_PROTECTED);
+     zend_declare_property_long(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_MAX_OVERFLOW), -1, ZEND_ACC_PROTECTED);
      zend_declare_property_null(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_COUNT), ZEND_ACC_PROTECTED);
      zend_declare_property_long(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_TIMER_ID), 0, ZEND_ACC_PROTECTED);
      zend_declare_property_bool(gene_pool_ce, ZEND_STRL(GENE_POOL_PROPERTY_CLOSED), 0, ZEND_ACC_PROTECTED);

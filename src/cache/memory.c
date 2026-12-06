@@ -700,29 +700,46 @@ static int gene_memory_del_core(const char *keyString, size_t keyString_len) {
  * scans the expiry table and drops up to 64 expired entries per pass, so the
  * worst-case growth between sweeps stays bounded. In Swoole the gate in
  * gene_memory_write_allowed() already stops TTL writes after the freeze, so
- * this only ever runs while writes are allowed. */
+ * this only ever runs while writes are allowed.
+ * [GENE_FIX:2026-12-06] The pass is now bounded by buckets VISITED (not only
+ * by keys deleted) and resumes from a per-partition cursor, so a large table
+ * of long-lived TTL entries costs at most SWEEP_VISIT bucket checks per pass
+ * while still being covered round-robin. rateLimit()/lock() inserts tick the
+ * same counter, and FPM RSHUTDOWN runs one throttled pass per second so keys
+ * expire even after TTL writes stop (gene_memory_expiry_reclaim). */
 #define GENE_MEMORY_EXPIRY_SWEEP_INTERVAL 32
 #define GENE_MEMORY_EXPIRY_SWEEP_BATCH 64
+#define GENE_MEMORY_EXPIRY_SWEEP_VISIT 256
 static void gene_cache_lru_remove_nolock(const char *keyString, size_t keyString_len);
 static void gene_memory_expiry_sweep_nolock(void) {
 	HashTable *expiry = GENE_MEMORY_EXPIRY_TABLE();
 	zend_string *keys[GENE_MEMORY_EXPIRY_SWEEP_BATCH];
-	uint32_t n = 0;
+	uint32_t n = 0, visited = 0, total;
+	HashPosition *cursor;
 	zend_string *k;
+	zend_ulong h;
 	zval *zv;
 	zend_long now;
-	if (!expiry || zend_hash_num_elements(expiry) == 0) {
+	if (!expiry || (total = zend_hash_num_elements(expiry)) == 0) {
 		return;
 	}
+	cursor = &GENE_G(memory_expiry_sweep_pos)[GENE_MEMORY_IS_BUSINESS() ? 1 : 0];
 	now = (zend_long)time(NULL);
-	ZEND_HASH_FOREACH_STR_KEY_VAL(expiry, k, zv) {
-		if (k && Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) <= now) {
-			keys[n++] = zend_string_copy(k);
-			if (n == GENE_MEMORY_EXPIRY_SWEEP_BATCH) {
-				break;
-			}
+	while (visited < GENE_MEMORY_EXPIRY_SWEEP_VISIT && visited < total) {
+		if (zend_hash_get_current_key_type_ex(expiry, cursor) == HASH_KEY_NON_EXISTENT) {
+			zend_hash_internal_pointer_reset_ex(expiry, cursor);
 		}
-	} ZEND_HASH_FOREACH_END();
+		visited++;
+		if (zend_hash_get_current_key_ex(expiry, &k, &h, cursor) == HASH_KEY_IS_STRING
+				&& (zv = zend_hash_get_current_data_ex(expiry, cursor)) != NULL
+				&& Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) <= now) {
+			keys[n++] = zend_string_copy(k);
+		}
+		zend_hash_move_forward_ex(expiry, cursor);
+		if (n == GENE_MEMORY_EXPIRY_SWEEP_BATCH) {
+			break;
+		}
+	}
 	while (n > 0) {
 		n--;
 		/* gene_memory_del_core also removes the key from the expiry table. */
@@ -730,6 +747,35 @@ static void gene_memory_expiry_sweep_nolock(void) {
 			gene_cache_lru_remove_nolock(ZSTR_VAL(keys[n]), ZSTR_LEN(keys[n]));
 		}
 		zend_string_release(keys[n]);
+	}
+}
+
+/* Count one TTL insert; every SWEEP_INTERVAL-th runs a bounded pass. WRLOCK held. */
+static zend_always_inline void gene_memory_expiry_tick_nolock(void) {
+	if (++GENE_G(memory_expiry_sweep_ctr) % GENE_MEMORY_EXPIRY_SWEEP_INTERVAL == 0) {
+		gene_memory_expiry_sweep_nolock();
+	}
+}
+
+/* FPM request-end reclaim: one bounded pass per partition, at most once per
+ * second. Never called in Swoole (route partition is lock-free after freeze). */
+void gene_memory_expiry_reclaim(void) {
+	zend_long now = (zend_long)time(NULL);
+	if (GENE_G(runtime_type) >= 2 || GENE_G(memory_expiry_sweep_last) == now) {
+		return;
+	}
+	GENE_G(memory_expiry_sweep_last) = now;
+	if (GENE_G(cache_expiry) && zend_hash_num_elements(GENE_G(cache_expiry)) > 0) {
+		GENE_CACHE_WRLOCK();
+		gene_memory_expiry_sweep_nolock();
+		GENE_CACHE_WRUNLOCK();
+	}
+	if (GENE_G(business_cache_expiry) && zend_hash_num_elements(GENE_G(business_cache_expiry)) > 0) {
+		GENE_G(cache_layer_memory_write_depth)++;
+		GENE_CACHE_WRLOCK();
+		gene_memory_expiry_sweep_nolock();
+		GENE_CACHE_WRUNLOCK();
+		GENE_G(cache_layer_memory_write_depth)--;
 	}
 }
 
@@ -976,8 +1022,8 @@ void gene_memory_set(char *keyString, size_t keyString_len, zval *zvalue,
 		gene_memory_set_expiry_nolock(keyString, keyString_len, validity);
 		/* [GENE_FIX:2026-08-07-5 N3] Periodically reclaim expired TTL entries
 		 * that were written but never read again (closes the FPM growth path). */
-		if (validity > 0 && ++GENE_G(memory_expiry_sweep_ctr) % GENE_MEMORY_EXPIRY_SWEEP_INTERVAL == 0) {
-			gene_memory_expiry_sweep_nolock();
+		if (validity > 0) {
+			gene_memory_expiry_tick_nolock();
 		}
 	copyval = zend_symtable_str_find(GENE_MEMORY_TABLE(), keyString, keyString_len);
 	if (copyval == NULL) {
@@ -1919,6 +1965,7 @@ PHP_METHOD(gene_memory, rateLimit) {
 		pkey = gene_str_persistent(router_e, router_e_len);
 		gene_symtable_update(GENE_MEMORY_TABLE(), pkey, &one);
 		gene_memory_set_expiry_nolock(router_e, router_e_len, window);
+		gene_memory_expiry_tick_nolock();
 		allowed = 1;
 	} else if (Z_TYPE_P(copyval) == IS_LONG) {
 		n = Z_LVAL_P(copyval);
@@ -1989,6 +2036,7 @@ PHP_METHOD(gene_memory, lock) {
 		pkey = gene_str_persistent(router_e, router_e_len);
 		gene_symtable_update(GENE_MEMORY_TABLE(), pkey, &tok);
 		gene_memory_set_expiry_nolock(router_e, router_e_len, ttl);
+		gene_memory_expiry_tick_nolock();
 		ok = 1;
 		if (GENE_G(cache_max_items) > 0) {
 			gene_cache_lru_touch_nolock(router_e, router_e_len);

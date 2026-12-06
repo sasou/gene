@@ -218,6 +218,7 @@ PHP_METHOD(gene_monitor, stats) {
 	/* [GENE_PERF:2026-07-30 M1] cooldown telemetry: how many cap triggers
 	 * were suppressed by the sweep cooldown. */
 	add_assoc_long(&mem, "co_contexts_sweep_skipped", (zend_long)GENE_G(co_contexts_sweep_skipped));
+	add_assoc_long(&mem, "co_contexts_probe_reclaimed", (zend_long)GENE_G(co_contexts_probe_reclaimed));
 	add_assoc_long(&mem, "ctx_pool_size", GENE_G(ctx_pool_size));
 	add_assoc_long(&mem, "ctx_pool_max", GENE_G(ctx_pool_max));
 	add_assoc_long(&mem, "ctx_pool_hit", (zend_long)GENE_G(ctx_pool_hit));
@@ -309,6 +310,7 @@ PHP_METHOD(gene_monitor, reset) {
 	GENE_G(co_contexts_sweep_scanned) = 0;
 	GENE_G(co_contexts_sweep_us) = 0;
 	GENE_G(co_contexts_sweep_skipped) = 0;
+	GENE_G(co_contexts_probe_reclaimed) = 0;
 	GENE_G(ctx_pool_hit) = 0;
 	GENE_G(ctx_pool_miss) = 0;
 	GENE_G(closure_src_cache_flushes) = 0;

@@ -918,17 +918,28 @@ static void gene_clear_request_state() {
  */
 static void gene_application_wait_worker_ready_once() {
 	if (GENE_G(runtime_type) >= 2 && !GENE_G(worker_ready)) {
-		zend_long waited_us = 0;
+		/* [GENE_FIX:2026-12-06] Yield via Swoole\Coroutine::sleep (works without
+		 * SWOOLE_HOOK_SLEEP), measure the deadline on the monotonic clock and
+		 * back off exponentially (1 ms -> 50 ms) to cut wakeups under startup
+		 * bursts. Outside a coroutine nothing else can mark ready on this
+		 * thread, so blocking would only stall the worker: warn and return. */
+		uint64_t deadline_ns = gene_hrtime() + (uint64_t)GENE_WORKER_READY_WAIT_MAX_US * 1000;
+		zend_long interval_us = GENE_WORKER_READY_WAIT_INTERVAL_US;
 		zval func_name, retval, param;
-		ZVAL_STRING(&func_name, "usleep");
-		ZVAL_LONG(&param, GENE_WORKER_READY_WAIT_INTERVAL_US);
-		while (!GENE_G(worker_ready) && waited_us < GENE_WORKER_READY_WAIT_MAX_US) {
-			ZVAL_UNDEF(&retval);
-			call_user_function(EG(function_table), NULL, &func_name, &retval, 1, &param);
-			zval_ptr_dtor(&retval);
-			waited_us += GENE_WORKER_READY_WAIT_INTERVAL_US;
+		if (gene_get_coroutine_id() >= 0) {
+			ZVAL_STRING(&func_name, "Swoole\\Coroutine::sleep");
+			while (!GENE_G(worker_ready) && gene_hrtime() < deadline_ns) {
+				ZVAL_DOUBLE(&param, (double)interval_us / 1000000.0);
+				ZVAL_UNDEF(&retval);
+				if (call_user_function(EG(function_table), NULL, &func_name, &retval, 1, &param) != SUCCESS || EG(exception)) {
+					zval_ptr_dtor(&retval);
+					break;
+				}
+				zval_ptr_dtor(&retval);
+				interval_us = interval_us * 2 > GENE_WORKER_READY_WAIT_INTERVAL_MAX_US ? GENE_WORKER_READY_WAIT_INTERVAL_MAX_US : interval_us * 2;
+			}
+			zval_ptr_dtor(&func_name);
 		}
-		zval_ptr_dtor(&func_name);
 		if (!GENE_G(worker_ready)) {
 			php_error_docref(NULL, E_WARNING, "Gene: worker not ready after %lds timeout",
 				(long)(GENE_WORKER_READY_WAIT_MAX_US / 1000000));

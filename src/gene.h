@@ -469,6 +469,9 @@ zend_bool co_contexts_cap_warned;
 zend_ulong co_ctx_allocs_since_sweep;
 zend_ulong co_contexts_sweep_mark;
 zend_ulong co_contexts_sweep_skipped;
+/* [GENE_FIX:2026-12-06] Incremental dead-ctx probe cursor and reclaim count. */
+HashPosition co_contexts_probe_pos;
+zend_ulong co_contexts_probe_reclaimed;
 /* [GENE_FEATURE:2026-07-30 F1] Opt-in Swoole coroutine defer auto-cleanup.
  * When enabled (gene.swoole_auto_cleanup=1, default off), the first ctx
  * allocation inside a coroutine registers a one-shot Swoole\Coroutine::defer
@@ -530,6 +533,10 @@ zend_ulong memory_cache_miss;
 /* [GENE_FIX:2026-08-07-5 N3] Write counter driving the sampling sweep of the
  * TTL expiry table (see gene_memory_expiry_sweep_nolock). */
 zend_ulong memory_expiry_sweep_ctr;
+/* [GENE_FIX:2026-12-06] Resume cursor per partition (0=route, 1=business)
+ * and last FPM request-end reclaim second. */
+HashPosition memory_expiry_sweep_pos[2];
+zend_long memory_expiry_sweep_last;
 /* [GENE_FEATURE:2026-07-30 F2] Cumulative request telemetry for
  * Gene\Monitor::stats(). Incremented in Application::run(). */
 zend_ulong request_count;

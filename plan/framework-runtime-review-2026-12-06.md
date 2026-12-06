@@ -34,4 +34,30 @@
 
 ## 已知热路径，仍待基准决定优先级
 
-上轮 [§3](framework-review-2026-12.md#3-极致高并发能从源码定位的成本) 的三个未实施项仍有效：注入请求的 `input($key)` 先合并整袋（不能把双 copy 算到未注入的 FPM）；FPM 配置刷新和实际导入的文件探测重复（不等于每请求 stat，锁内 stat 已移出）；ext-curl share 每次 attach 的配置构建和 PHP 桥接（不适用于 Swoole 原生客户端）。仅将它们列为已定位的重复工作，不声明是生产瓶颈。
+上轮 [§3](framework-review-2026-12.md#3-极致高并发能从源码定位的成本) 的三个未实施项仍有效（本轮未处理）：注入请求的 `input($key)` 先合并整袋（不能把双 copy 算到未注入的 FPM）；FPM 配置刷新和实际导入的文件探测重复（不等于每请求 stat，锁内 stat 已移出）；ext-curl share 每次 attach 的配置构建和 PHP 桥接（不适用于 Swoole 原生客户端）。仅将它们列为已定位的重复工作，不声明是生产瓶颈。
+
+## 修复结果（2026-12-06）
+
+五项代码证据均与源码一致，已全部修复。下面说明每项改了什么，以及复盘时确认的边界。
+
+| 项 | 修复 | 位置 |
+|----|------|------|
+| P1 池溢出建连 | 新增可选项 `maxOverflow`（构造配置、`Pool::create()`、`RedisPool::create()` 的 options 都支持；默认 `-1` 保持旧行为，即不设上限）。设为 `>=0` 时，等待超时后先原子预占计数（`add` 后读取新值），超出 `max + maxOverflow` 就回滚，并发出 `E_WARNING`、返回 `null`。这样并发超时协程无法越过上限，与第 2 步“低于 max”的预占检查同构。 | `db/pool.c`、`cache/redis_pool.c` |
+| P1 Memory TTL 回收 | (1) `rateLimit()`/`lock()` 插入新键时也推进扫描计数，与正 TTL `set` 共用同一个计数器，因此“只用 rateLimit、关闭业务容量跟踪”的场景也会被回收；(2) 新增 `gene_memory_expiry_reclaim()`，FPM 的 RSHUTDOWN 每秒最多跑一次，路由区、业务区各扫一轮受限扫描，停写后过期键也会随时间清除。Swoole（`runtime_type>=2`）不走这条路径，因为 freeze 后路由区读者不加锁。 | `cache/memory.c`、`gene.c` |
+| P2 死 ctx 驻留 | 新增 `gene_co_contexts_probe()`：未达软阈值时，每次新分配 ctx 都从游标位置用 `Coroutine::exists` 探测最多 4 项，删掉已死的项。不受 16 项下限和冷却限制，每次分配是 O(1)。计数导出为 `Monitor` 的 `co_contexts_probe_reclaimed`。达到阈值时仍走原来的全量 sweep 和冷却。 | `gene.c`、`tool/monitor.c` |
+| P2 readiness 等待 | 在协程内改用 `Swoole\Coroutine::sleep`，不依赖 sleep hook；deadline 用 `gene_hrtime()` 单调时钟计算；间隔从 1 ms 指数退避到 50 ms，减少启动突发时的唤醒次数。在非协程上下文中，同线程没有别的执行流能标记 ready，所以不再阻塞，直接告警后返回。 | `app/application.c/h` |
+| P2 扫描访问量 | `gene_memory_expiry_sweep_nolock()` 每轮最多访问 256 项（`SWEEP_VISIT`），最多删除 64 项；每个分区各有一个 `HashPosition` 游标，下一轮从上次位置继续，整表轮转覆盖。写锁持有时间因此与表大小无关。 | `cache/memory.c` |
+
+复盘要点：
+
+- 游标统一用 `HashPosition` API（`zend_hash_get_current_key_type_ex` / `move_forward_ex`），不直接读 `arData`。原因是 `co_contexts` 按连续 cid 插入时可能变成 packed 表，PHP 8.2+ 的 packed 表没有 Bucket；游标失效或越界时会自动回到表头。
+- 待删项先收集、遍历结束后再删除；删除不会重排表，所以游标不会悬垂。表很小时可能绕回来重复收集同一项，第二次删除是空操作。
+- `maxOverflow` 默认值不改变现有语义，因为原来“超时也拿到连接”是有意的设计。生产上需要过载隔离时，应显式设置一个有限值，并处理返回的 `null`。
+- `gene.h` 新增了全局字段，增量编译前必须删除旧 `.obj`（`task_build_x64.bat` 已经处理）。
+
+验证：
+
+- Windows PHP 8.1.30 NTS x64 编译 `php_gene.dll`，0 warning。
+- TestRunner 除环境原因外全部通过。环境原因有两个：树内 php.exe 没有 pdo_sqlite，影响 OrmTest/DemoLoadTest；没有 ctype，影响 RouterTest 中 1 项。两者与本次改动无关。
+- 新增 `LifecycleTest::testMemoryRateLimitTtlReclaim`：64 个 1 s 窗口的 rateLimit 键过期后，再插入 64 个新键，业务区项数保持 68，说明过期项已被回收（修复前会涨到 132）。
+- 池溢出上限、ctx 探测和 readiness 退避依赖 Swoole，本机无法运行，仍需按上文各条“验证”在 Linux Swoole 上实测。

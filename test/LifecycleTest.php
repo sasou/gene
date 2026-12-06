@@ -279,6 +279,28 @@ class LifecycleTest
         echo "\n";
     }
 
+    public function testMemoryRateLimitTtlReclaim()
+    {
+        echo "Testing Memory::rateLimit TTL reclaim without re-read:\n";
+        $m = new \Gene\Memory('lifecycle_ttl');
+        $p = 'rlx_' . bin2hex(random_bytes(4)) . '_';
+        for ($i = 0; $i < 64; $i++) {
+            $m->rateLimit($p . $i, 5, 1);
+        }
+        $before = $m->stats()['business_cache_items'] ?? -1;
+        sleep(2);
+        for ($i = 0; $i < 64; $i++) {
+            $m->rateLimit($p . 'n' . $i, 5, 60);
+        }
+        $after = $m->stats()['business_cache_items'] ?? -1;
+        if ($before >= 0 && $after < $before + 64) {
+            echo "✓ rateLimit inserts sweep expired keys (before=$before after=$after)\n";
+        } else {
+            echo "✗ rateLimit TTL reclaim: before=$before after=$after\n";
+        }
+        echo "\n";
+    }
+
     public function testRedisRateLimitLock()
     {
         echo "Testing Redis::rateLimit / lock:\n";
@@ -328,6 +350,7 @@ class LifecycleTest
         $this->testSseWrite();
         $this->testCrypto();
         $this->testMemoryRateLimitLock();
+        $this->testMemoryRateLimitTtlReclaim();
         $this->testRedisRateLimitLock();
         echo "=== Lifecycle Primitives Test Suite Complete ===\n";
     }
