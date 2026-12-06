@@ -758,15 +758,18 @@ static zend_always_inline void gene_memory_expiry_tick_nolock(void) {
 	}
 }
 
-/* FPM request-end reclaim: one bounded pass per partition, at most once per
- * second. Never called in Swoole (route partition is lock-free after freeze). */
+/* Time-driven reclaim: one bounded pass per partition, at most once per
+ * second. FPM calls it at RSHUTDOWN; Swoole calls it on coroutine ctx
+ * allocation and sweeps only the business partition (always lock-protected;
+ * every Memory/Cache request-time write lands there), never the route
+ * partition, whose readers are lock-free after the freeze. */
 void gene_memory_expiry_reclaim(void) {
 	zend_long now = (zend_long)time(NULL);
-	if (GENE_G(runtime_type) >= 2 || GENE_G(memory_expiry_sweep_last) == now) {
+	if (GENE_G(memory_expiry_sweep_last) == now) {
 		return;
 	}
 	GENE_G(memory_expiry_sweep_last) = now;
-	if (GENE_G(cache_expiry) && zend_hash_num_elements(GENE_G(cache_expiry)) > 0) {
+	if (GENE_G(runtime_type) < 2 && GENE_G(cache_expiry) && zend_hash_num_elements(GENE_G(cache_expiry)) > 0) {
 		GENE_CACHE_WRLOCK();
 		gene_memory_expiry_sweep_nolock();
 		GENE_CACHE_WRUNLOCK();

@@ -1307,6 +1307,9 @@ gene_request_context *gene_request_ctx_slow(void) {
 		} else {
 			gene_co_contexts_probe();
 		}
+		/* [GENE_FIX:2026-12-06] Swoole has no per-request RSHUTDOWN: drive the
+		 * throttled (1/s) business-partition TTL reclaim from here instead. */
+		gene_memory_expiry_reclaim();
 		/* [GENE_PERF:2026-04-24] Acquire from the struct pool when available;
 		 * ecalloc only when the pool is empty. In Swoole steady state this
 		 * eliminates the per-coroutine-spawn allocator round trip. */

@@ -70,3 +70,11 @@
 - **`max + maxOverflow` 有符号溢出**：改为 `reserved > max && reserved - max > maxOverflow`。
 
 验证：Windows PHP 8.1 NTS x64 重新编译，0 warning；TestRunner 1058/1068，失败项仍为环境缺少 ctype/pdo_sqlite 导致的 10 项，与基线相同。驱动层拒绝路径和 ctx 探测仍需在 Linux Swoole 上实测。
+
+## 三轮收口（2026-12-06）
+
+- **Swoole 业务区 TTL 回收**：此前时间驱动回收只在 FPM RSHUTDOWN 运行，Swoole 中过期键要等后续 TTL 写入才会被扫到。现在 `gene_memory_expiry_reclaim()` 在 Swoole 新协程 ctx 分配时也会调用，仍按每秒最多一轮节流，并且只扫业务区。所有请求期写入（`Memory::set/rateLimit/lock/incr`、`Cache`）都会提升写深度并落到业务区；业务区读写始终持有自己的锁，路由区冻结后无锁读取，因此不扫路由区。热路径新增的开销只有一次 `time()` 和一次比较。
+- **复核澄清**：PHP 侧 `Memory::set` 调用时会提升写深度，因此 `cache_max_items>0` 时也受 LRU 上限约束；原清单中“直接 `Memory::set` 不进入容量跟踪”只在默认 `cache_max_items=0`（不限）时成立，这属于配置选择，不是缺陷。
+- **保留的设计边界**：`maxOverflow` 默认 `-1` 不设上限，保持兼容，需要过载隔离时应显式配置；worker 空闲且不再创建新 ctx 时，死 ctx 和过期项会停留在此前的峰值，但不会继续增长；`waitWorkerReady` 超时仍只告警。
+
+验证：重编 0 warning；TestRunner 1058/1068，与基线一致。Swoole 路径仍待 Linux 实测。
