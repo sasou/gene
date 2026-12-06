@@ -130,6 +130,21 @@ set GENE_TEST_PHP_ARGS=-n -d extension=F:\php_src\php-8.6.0-src\x64\Release\php_
 F:\php_src\php-8.6.0-src\x64\Release\php.exe %GENE_TEST_PHP_ARGS% test\TestRunner.php
 ```
 
+#### 全版本批量构建环境（2026-12-06 验证）
+
+| 项目 | 路径/配置 |
+|------|-----------|
+| PHP 源码树 | `F:\php_src\php-8.2.36-src` / `php-8.3.37-src` / `php-8.4.28-src` / `php-8.5.13-src` / `php-8.6.0-src`（8.1 树已移除）；各树 `ext\gene` 均是指向本仓库 `src/` 的 Junction |
+| configure | 各树一致：`--disable-all --enable-cli --disable-zts --enable-pdo --enable-gene=shared`（config.nice.bat 已被 configure 重写为规范化复现脚本） |
+| 产物 | 各树 `x64\Release\` 下 `php_gene.dll`（~950-990KB）+ `php.exe`/`php8.dll`（冒烟自测用） |
+| 构建编排 | `F:\php_src\task_build_x64_full.bat`（buildconf→configure→清 gene obj→nmake）；日志 `F:\php_src\build-<ver>.log`；五树可并行（i9-13900H 20T/32G，单树全量约 4-5 分钟） |
+| 冒烟脚本 | `F:\php_src\gene_smoke.php`（类注册 + Memory 往返） |
+
+- **本机工具链现状（2026-12-06）**：仅装有 VS2019 16.11（vs16，`D:\vs2019\ide`）；VS2022/VS2026 未安装（`D:\vs2022` 只剩共享组件残骸，vswhere 探测不到）。上述五版**全部用 vs16 编译通过**——php-src configure 仅硬拒 MSC_VER<1920，8.4-8.6 并无阻断 vs16 的 C11 特性。
+- **ABI 影响**：模块 build ID 含编译器标识且 `strcmp` 严格匹配（`ext/standard/dl.c`）。vs16 产物可直接加载进官方 vs16 二进制（**8.2/8.3**，已用 wampServer PHP 8.2.35 验证）；对官方 **8.4/8.5（vs17）/8.6（vs18）** 二进制则拒载，需搭配同工具链自举 php.exe（树内已带）或安装 VS2022/2026 重编。
+- **config.nice.bat 自重写陷阱**：configure.js 每次运行都会就地重写 config.nice.bat；若手写内容的版本作为入口被 `call`，cmd 按旧字节偏移续读会执行乱码命令（典型报错 `'e-pdo" "--enable-gene' is not recognized`）。只有内容已是规范化复现脚本时自调用才无害——fresh 树首次 configure 必须直调 `configure.bat`，`task_build_x64_full.bat` 已按此处理。
+- **最小化构建的回归注意**：`--disable-all` 关闭了 ctype，而 `RouterTest::testRequestIdPolicy` 用 `ctype_xdigit()`——树内 php.exe 直跑 TestRunner 会在该处 fatal 截断（非 gene 缺陷）。完整回归请用 wampServer PHP（ctype/pdo_sqlite/openssl 齐全）+ `-d extension=<新dll>`；OrmTest/DemoLoadTest 的 sqlite 用例在无 pdo_sqlite 时报 `could not find driver`，属环境缺失。
+
 ## 验证与测试
 
 | 范围 | 入口 |
