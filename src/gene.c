@@ -1103,6 +1103,53 @@ void gene_co_contexts_sweep(void) {
 }
 /* }}} */
 
+/* {{{ gene_co_contexts_probe
+ * [GENE_FIX:2026-12-06] Incremental dead-context reclaim on every new ctx
+ * allocation, independent of the soft cap and the 16-entry sweep floor: probe
+ * at most GENE_CO_PROBE_BUDGET buckets from a resume cursor with
+ * Swoole\Coroutine::exists and drop dead ones. Coroutines that exit without
+ * cleanup(true) (and with auto-cleanup off) are thus reclaimed round-robin at
+ * O(1) cost per allocation instead of lingering until the cap is reached. */
+#define GENE_CO_PROBE_BUDGET 4
+#define GENE_CO_PROBE_SLOTS 16
+static void gene_co_contexts_probe(void) {
+	HashTable *ht = GENE_G(co_contexts);
+	zend_ulong victims[GENE_CO_PROBE_BUDGET];
+	uint32_t n = 0, probed = 0, visited = 0, used, idx, i;
+	zend_ulong cur_cid, h;
+	zend_string *skey;
+	zval *zv;
+	HashPosition pos;
+	if (!ht || zend_hash_num_elements(ht) == 0 || !gene_swoole_co_exists_resolve()) {
+		return;
+	}
+	used = ht->nNumUsed;
+	cur_cid = (GENE_G(current_cid) >= 0) ? (zend_ulong)GENE_G(current_cid) : ~(zend_ulong)0;
+	/* Raw-slot cursor (gene_ht_slot handles packed tables): at most
+	 * GENE_CO_PROBE_SLOTS slots touched and GENE_CO_PROBE_BUDGET liveness
+	 * probes per allocation, so the cost is O(1) even on sparse tables. */
+	pos = GENE_G(co_contexts_probe_pos);
+	while (probed < GENE_CO_PROBE_BUDGET && visited < GENE_CO_PROBE_SLOTS && visited < used) {
+		if (pos >= used) {
+			pos = 0;
+		}
+		idx = pos++;
+		visited++;
+		if (gene_ht_slot(ht, idx, &skey, &h, &zv) && !skey && h != cur_cid) {
+			probed++;
+			if (gene_swoole_co_exists((zend_long)h) == 0) {
+				victims[n++] = h;
+			}
+		}
+	}
+	GENE_G(co_contexts_probe_pos) = pos;
+	for (i = 0; i < n; i++) {
+		zend_hash_index_del(ht, victims[i]);
+	}
+	GENE_G(co_contexts_probe_reclaimed) += n;
+}
+/* }}} */
+
 /* {{{ gene_swoole_defer_resolve �� one-shot lazy resolve of Swoole\Coroutine::defer
  * [GENE_FEATURE:2026-07-30 F1] Swoole\Coroutine is an internal class with
  * process-lifetime function entries, so caching defer's zend_function* in
@@ -1169,7 +1216,16 @@ gene_request_context *gene_request_ctx_slow(void) {
 	 * as long as we haven't yielded. This skips the Swoole getcid() PHP call entirely
 	 * for every GENE_REQ() access inside a non-yielding C call chain (the common case). */
 	if (EXPECTED(GENE_G(current_ctx) != NULL && GENE_G(current_vm_stack) == (void *)EG(vm_stack))) {
-		return GENE_G(current_ctx);
+		/* [GENE_FIX:2026-12-06] A coroutine that exits without cleanup leaves
+		 * current_vm_stack pointing at its freed stack; the next new coroutine
+		 * commonly receives the same address and would silently inherit the
+		 * dead coroutine's ctx (later reclaimed by probe/sweep). Confirm the
+		 * cid via the few-ns C-API when available. */
+		if (EXPECTED(gene_swoole_getcid_capi == NULL
+				|| (zend_long)gene_swoole_getcid_capi() == GENE_G(current_cid)
+				|| GENE_G(current_cid) == -2)) {
+			return GENE_G(current_ctx);
+		}
 	}
 	/* Slow path: resolve coroutine id via Swoole */
 	cid = gene_get_coroutine_id();
@@ -1257,7 +1313,12 @@ gene_request_context *gene_request_ctx_slow(void) {
 			} else {
 				GENE_G(co_contexts_sweep_skipped)++;
 			}
+		} else {
+			gene_co_contexts_probe();
 		}
+		/* [GENE_FIX:2026-12-06] Swoole has no per-request RSHUTDOWN: drive the
+		 * throttled (1/s) business-partition TTL reclaim from here instead. */
+		gene_memory_expiry_reclaim();
 		/* [GENE_PERF:2026-04-24] Acquire from the struct pool when available;
 		 * ecalloc only when the pool is empty. In Swoole steady state this
 		 * eliminates the per-coroutine-spawn allocator round trip. */
@@ -1321,6 +1382,8 @@ static void php_gene_init_globals() {
 	GENE_G(co_ctx_allocs_since_sweep) = 0;
 	GENE_G(co_contexts_sweep_mark) = 0;
 	GENE_G(co_contexts_sweep_skipped) = 0;
+	GENE_G(co_contexts_probe_pos) = 0;
+	GENE_G(co_contexts_probe_reclaimed) = 0;
 	/* [GENE_FEATURE:2026-07-30 F1] swoole_auto_cleanup itself comes from
 	 * php.ini �� do NOT zero it here (same rule as ctx_pool_prewarm). */
 	GENE_G(swoole_defer_func) = NULL;
@@ -1353,6 +1416,9 @@ static void php_gene_init_globals() {
 	GENE_G(memory_cache_miss) = 0;
 	/* [GENE_FIX:2026-08-07-5 N3] */
 	GENE_G(memory_expiry_sweep_ctr) = 0;
+	GENE_G(memory_expiry_sweep_pos)[0] = 0;
+	GENE_G(memory_expiry_sweep_pos)[1] = 0;
+	GENE_G(memory_expiry_sweep_last) = 0;
 	/* [GENE_FIX:2026-08-23 UAF-1] cache_reserve comes from php.ini �� do NOT
 	 * zero it here (same rule as ctx_pool_prewarm / cache_easy_ttl). */
 	GENE_G(cache_business_dirty) = 0;
@@ -1367,6 +1433,7 @@ static void php_gene_init_globals() {
 	/* [GENE_FEATURE:2026-07-30 F6] cache_easy_ttl comes from php.ini ��
 	 * do NOT zero it here (same rule as ctx_pool_prewarm). */
 	GENE_G(cache_easy_expired) = 0;
+	GENE_G(cache_easy_evicted) = 0;
 	/* [GENE_FEATURE:2026-08-07 F1-7b] slow_query_ms comes from php.ini ��
 	 * do NOT zero it here (same rule as cache_easy_ttl). */
 	GENE_G(db_slow_query_count) = 0;
@@ -1792,6 +1859,11 @@ PHP_RINIT_FUNCTION(gene) {
  */
 PHP_RSHUTDOWN_FUNCTION(gene) {
 	php_gene_close_request_globals();
+	/* [GENE_FIX:2026-12-02] log_keep_open streams are request-allocated
+	 * resources: close them before zend_close_rsrc_list() frees them. */
+	gene_log_shutdown_streams();
+	/* [GENE_FIX:2026-12-06] Time-driven TTL reclaim for FPM workers. */
+	gene_memory_expiry_reclaim();
 	return SUCCESS; // @suppress("Symbol is not resolved")
 }
 /* }}} */

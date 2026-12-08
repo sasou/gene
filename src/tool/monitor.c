@@ -111,7 +111,7 @@ static void gene_monitor_collect_pools(zend_class_entry *pool_ce, const char *pr
 static void gene_monitor_sec_item(zval *arr, const char *ini, const char *recommended, int ok)
 {
 	zval item;
-	char *v = zend_ini_string_ex((char *) ini, strlen(ini), 0, NULL);
+	const char *v = zend_ini_string_ex(ini, strlen(ini), 0, NULL);
 	array_init_size(&item, 3);
 	add_assoc_string(&item, "value", v ? v : "");
 	add_assoc_string(&item, "recommended", (char *) recommended);
@@ -125,13 +125,13 @@ static void gene_monitor_sec_item(zval *arr, const char *ini, const char *recomm
 
 static int gene_monitor_ini_on(const char *ini)
 {
-	char *v = zend_ini_string_ex((char *) ini, strlen(ini), 0, NULL);
+	const char *v = zend_ini_string_ex(ini, strlen(ini), 0, NULL);
 	return v && (strcmp(v, "1") == 0 || strcasecmp(v, "on") == 0 || strcasecmp(v, "true") == 0);
 }
 
 static int gene_monitor_ini_empty(const char *ini)
 {
-	char *v = zend_ini_string_ex((char *) ini, strlen(ini), 0, NULL);
+	const char *v = zend_ini_string_ex(ini, strlen(ini), 0, NULL);
 	return !v || !*v;
 }
 
@@ -141,7 +141,7 @@ static int gene_monitor_ini_empty(const char *ini)
  * means deployment-dependent (review manually). Pure read.
  */
 PHP_METHOD(gene_monitor, security) {
-	char *ss;
+	const char *ss;
 	ZEND_PARSE_PARAMETERS_NONE();
 	array_init(return_value);
 	gene_monitor_sec_item(return_value, "gene.view_autoescape", "1", GENE_G(view_autoescape));
@@ -218,6 +218,7 @@ PHP_METHOD(gene_monitor, stats) {
 	/* [GENE_PERF:2026-07-30 M1] cooldown telemetry: how many cap triggers
 	 * were suppressed by the sweep cooldown. */
 	add_assoc_long(&mem, "co_contexts_sweep_skipped", (zend_long)GENE_G(co_contexts_sweep_skipped));
+	add_assoc_long(&mem, "co_contexts_probe_reclaimed", (zend_long)GENE_G(co_contexts_probe_reclaimed));
 	add_assoc_long(&mem, "ctx_pool_size", GENE_G(ctx_pool_size));
 	add_assoc_long(&mem, "ctx_pool_max", GENE_G(ctx_pool_max));
 	add_assoc_long(&mem, "ctx_pool_hit", (zend_long)GENE_G(ctx_pool_hit));
@@ -235,6 +236,7 @@ PHP_METHOD(gene_monitor, stats) {
 	/* [GENE_FEATURE:2026-07-30 F6] cache_easy TTL governance telemetry. */
 	add_assoc_long(&mem, "cache_easy_ttl", GENE_G(cache_easy_ttl));
 	add_assoc_long(&mem, "cache_easy_expired", (zend_long)GENE_G(cache_easy_expired));
+	add_assoc_long(&mem, "cache_easy_evicted", (zend_long)GENE_G(cache_easy_evicted));
 	add_assoc_zval_ex(return_value, ZEND_STRL("memory"), &mem);
 
 	/* named DB pools (Gene\Pool static instances registry). */
@@ -308,10 +310,12 @@ PHP_METHOD(gene_monitor, reset) {
 	GENE_G(co_contexts_sweep_scanned) = 0;
 	GENE_G(co_contexts_sweep_us) = 0;
 	GENE_G(co_contexts_sweep_skipped) = 0;
+	GENE_G(co_contexts_probe_reclaimed) = 0;
 	GENE_G(ctx_pool_hit) = 0;
 	GENE_G(ctx_pool_miss) = 0;
 	GENE_G(closure_src_cache_flushes) = 0;
 	GENE_G(cache_easy_expired) = 0;
+	GENE_G(cache_easy_evicted) = 0;
 	GENE_G(route_eval_calls) = 0;
 	GENE_G(route_eval_bytes) = 0;
 	GENE_G(route_eval_compiled) = 0;

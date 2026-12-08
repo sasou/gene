@@ -263,77 +263,76 @@ ZEND_END_ARG_INFO()
  */
 void load_file(char *key, size_t key_len, char *php_script, zend_long validity) {
 
-	int import = 0;
-	zend_long cur, times = 0;
-	filenode *val;
+	/* [GENE_FIX:2026-12-02] Ownership + commit semantics:
+	 *  - never hold a filenode pointer outside the cache lock (snapshot/claim/
+	 *    commit re-find by key), so TTL/capacity deletes cannot dangle;
+	 *  - ftime is the mtime of the last *successful* import and is only
+	 *    published after gene_load_import() succeeds (fmtime = -1 marks
+	 *    "last attempt succeeded"). A failure records fmtime/ftry instead and
+	 *    keeps ftime; the path is retried when its mtime changes or,
+	 *    for an unchanged mtime, at most every GENE_FILE_CACHE_EASY_RETRY
+	 *    seconds. The warning is emitted once per distinct failure mtime. */
+	filenode snap, node;
+	zend_long cur, mtime;
+	bool cached, ok;
 	if (UNEXPECTED(!gene_memory_write_allowed("Application::load"))) {
 		return;
 	}
-	if (key_len) {
-		val = file_cache_get_easy(key, key_len);
-		if (val) {
-			if (val->status == 1) {
-				return;
-			}
-			cur = time(NULL);
-			/* [GENE_FEATURE:2026-07-30 F6] gene.cache_easy_ttl backstop
-			 * (seconds, 0 = disabled): lazily expire cache_easy entries
-			 * older than the TTL on read. Bounds the table for dynamic
-			 * load keys; the file is re-imported below via the
-			 * not-found branch. Expiries are counted in
-			 * cache_easy_expired (Gene\Monitor::stats). */
-			if (GENE_G(cache_easy_ttl) > 0
-					&& (cur - val->stime) > GENE_G(cache_easy_ttl)) {
-				GENE_CACHE_WRLOCK();
-				zend_hash_str_del(GENE_G(cache_easy), key, key_len);
-				GENE_CACHE_WRUNLOCK();
-				GENE_G(cache_easy_expired)++;
-				val = NULL;
-			}
+	if (!key_len) {
+		return;
+	}
+	cur = time(NULL);
+	cached = file_cache_easy_snapshot(key, key_len, &snap);
+	if (cached) {
+		if (snap.status == 1) {
+			return;
 		}
-		if (val) {
-			times = cur - val->stime;
-			if (times > val->validity) {
-				/* [GENE_PERF:2026-04-17] Batch the 3 consecutive lock cycles into 2:
-				 * one to publish "loading" state, one to either commit new mtime (while
-				 * keeping status=1 so concurrent loaders skip) or reset status=0. */
-				zend_long new_mtime;
-				GENE_CACHE_WRLOCK();
-				val->status = 1;
-				val->stime = cur;
-				val->validity = validity;
-				GENE_CACHE_WRUNLOCK();
-				new_mtime = gene_file_modified(php_script, 0);
-				GENE_CACHE_WRLOCK();
-				if (new_mtime != val->ftime) {
-					import = 1;
-					val->ftime = new_mtime;
-					/* keep status=1 across gene_load_import */
-				} else {
-					val->status = 0;
-				}
-				GENE_CACHE_WRUNLOCK();
-			}
+		/* [GENE_FEATURE:2026-07-30 F6] gene.cache_easy_ttl backstop
+		 * (seconds, 0 = disabled): lazily expire cache_easy entries
+		 * older than the TTL on read; counted in cache_easy_expired. */
+		if (GENE_G(cache_easy_ttl) > 0 && (cur - snap.stime) > GENE_G(cache_easy_ttl)
+				&& file_cache_easy_expire(key, key_len, cur, GENE_G(cache_easy_ttl))) {
+			GENE_G(cache_easy_expired)++;
+			cached = 0;
+		}
+	}
+	if (cached) {
+		if ((cur - snap.stime) <= snap.validity) {
+			return;
+		}
+		if (!file_cache_easy_claim(key, key_len, cur, validity, &snap)) {
+			return;
+		}
+		mtime = gene_file_modified(php_script, 0);
+		if (snap.fmtime == -1 && mtime == snap.ftime) {
+			file_cache_easy_release(key, key_len);
+			return;
+		}
+		if (snap.fmtime != -1 && snap.fmtime == mtime
+				&& (cur - snap.ftry) < GENE_FILE_CACHE_EASY_RETRY) {
+			file_cache_easy_release(key, key_len);
+			return;
+		}
+	} else {
+		node.stime = cur;
+		node.ftime = 0;
+		node.validity = validity;
+		node.fmtime = -1;
+		node.ftry = 0;
+		node.status = 1;
+		snap = node;
+		mtime = gene_file_modified(php_script, 0);
+		cached = file_cache_easy_insert(key, key_len, &node);
+	}
+	ok = gene_load_import(php_script, NULL, NULL, 1) ? 1 : 0;
+	if (!ok && snap.fmtime != mtime) {
+		php_error_docref(NULL, E_WARNING, "Unable to load config file %s", php_script);
+	}
+	if (cached) {
+		if (ok) {
+			file_cache_easy_commit(key, key_len, mtime, -1, 0);
 		} else {
-			import = 1;
-			file_cache_set_val(key, key_len, 0, validity);
-			val = file_cache_get_easy(key, key_len);
-			if (val) {
-				GENE_CACHE_WRLOCK();
-				val->status = 1;
-				val->ftime = gene_file_modified(php_script, 0);
-				GENE_CACHE_WRUNLOCK();
-			}
-		}
-		if (import) {
-			if(!gene_load_import(php_script, NULL, NULL, 1)) {
-				php_error_docref(NULL, E_WARNING, "Unable to load config file %s", php_script);
-			}
-			if (val) {
-				GENE_CACHE_WRLOCK();
-				val->status = 0;
-				GENE_CACHE_WRUNLOCK();
-			}
+			file_cache_easy_commit(key, key_len, snap.ftime, mtime, cur);
 		}
 	}
 }
@@ -919,17 +918,28 @@ static void gene_clear_request_state() {
  */
 static void gene_application_wait_worker_ready_once() {
 	if (GENE_G(runtime_type) >= 2 && !GENE_G(worker_ready)) {
-		zend_long waited_us = 0;
+		/* [GENE_FIX:2026-12-06] Yield via Swoole\Coroutine::sleep (works without
+		 * SWOOLE_HOOK_SLEEP), measure the deadline on the monotonic clock and
+		 * back off exponentially (1 ms -> 50 ms) to cut wakeups under startup
+		 * bursts. Outside a coroutine nothing else can mark ready on this
+		 * thread, so blocking would only stall the worker: warn and return. */
+		uint64_t deadline_ns = gene_hrtime() + (uint64_t)GENE_WORKER_READY_WAIT_MAX_US * 1000;
+		zend_long interval_us = GENE_WORKER_READY_WAIT_INTERVAL_US;
 		zval func_name, retval, param;
-		ZVAL_STRING(&func_name, "usleep");
-		ZVAL_LONG(&param, GENE_WORKER_READY_WAIT_INTERVAL_US);
-		while (!GENE_G(worker_ready) && waited_us < GENE_WORKER_READY_WAIT_MAX_US) {
-			ZVAL_UNDEF(&retval);
-			call_user_function(EG(function_table), NULL, &func_name, &retval, 1, &param);
-			zval_ptr_dtor(&retval);
-			waited_us += GENE_WORKER_READY_WAIT_INTERVAL_US;
+		if (gene_get_coroutine_id() >= 0) {
+			ZVAL_STRING(&func_name, "Swoole\\Coroutine::sleep");
+			while (!GENE_G(worker_ready) && gene_hrtime() < deadline_ns) {
+				ZVAL_DOUBLE(&param, (double)interval_us / 1000000.0);
+				ZVAL_UNDEF(&retval);
+				if (call_user_function(EG(function_table), NULL, &func_name, &retval, 1, &param) != SUCCESS || EG(exception)) {
+					zval_ptr_dtor(&retval);
+					break;
+				}
+				zval_ptr_dtor(&retval);
+				interval_us = interval_us * 2 > GENE_WORKER_READY_WAIT_INTERVAL_MAX_US ? GENE_WORKER_READY_WAIT_INTERVAL_MAX_US : interval_us * 2;
+			}
+			zval_ptr_dtor(&func_name);
 		}
-		zval_ptr_dtor(&func_name);
 		if (!GENE_G(worker_ready)) {
 			php_error_docref(NULL, E_WARNING, "Gene: worker not ready after %lds timeout",
 				(long)(GENE_WORKER_READY_WAIT_MAX_US / 1000000));

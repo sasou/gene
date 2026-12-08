@@ -113,6 +113,39 @@ F:\php-sdk-2.8.4\phpsdk-vs16-x64.bat -t task.bat
 - Windwos下需要保持src/*.c,*.h 为 UTF-8 with BOM编码，不然会出现warnings。
 - 部署前确认 WampServer 的 httpd/php-cgi 未锁定旧 DLL，再执行覆盖。
 
+#### PHP 8.6 构建环境（2026-12-03 验证）
+
+| 项目 | 路径/配置 |
+|------|-----------|
+| PHP 源码树 | `F:\php_src\php-8.6.0-src`（NTS x64），`ext\gene` 同样是指向 `src/` 的 Junction |
+| 构建产物 | `x64\Release\` 下 `php.exe`/`php-cgi.exe`/`php_gene.dll`/`php_pdo_sqlite.dll` |
+| configure | `--disable-all --enable-cli --enable-cgi --disable-zts --enable-ctype --enable-pdo --with-pdo-sqlite=shared --enable-gene=shared` |
+| sqlite 依赖 | `F:\php_src\deps\`（configure 探测 `..\deps`）：`lib\libsqlite3_a.lib` 为 sqlite amalgamation 3.54.1 本机 vs17 静态编译（`/MD /DSQLITE_ENABLE_COLUMN_METADATA`），头文件在 `include\` |
+
+- **工具链警示**：php.net 官方 8.6 二进制全部为 **vs18**（Visual Studio 2026）。PHP 模块构建 ID 含编译器标识且严格匹配——本机 vs17（VS2022）产物**不能**加载进官方 vs18 二进制，反之亦然。本机验证用自举 vs17 全套（php.exe + pdo_sqlite + gene 同工具链）完成；面向官方二进制的 Windows 发布构建必须安装 VS2026 并用 `phpsdk-vs18-x64.bat`（本机 `C:\Program Files\Microsoft Visual Studio\18` 目前只是空目录，VS2026 未安装）。
+- 8.6 回归命令（全部使用树内产物，无需外部 PHP）：
+
+```bat
+set GENE_TEST_PHP_ARGS=-n -d extension=F:\php_src\php-8.6.0-src\x64\Release\php_pdo_sqlite.dll -d extension=F:\php_src\php-8.6.0-src\x64\Release\php_gene.dll
+F:\php_src\php-8.6.0-src\x64\Release\php.exe %GENE_TEST_PHP_ARGS% test\TestRunner.php
+```
+
+#### 全版本批量构建环境（2026-12-07 验证）
+
+| 项目 | 路径/配置 |
+|------|-----------|
+| PHP 源码树 | `F:\php_src\php-8.1.30-src` / `php-8.2.36-src` / `php-8.3.37-src` / `php-8.4.28-src` / `php-8.5.13-src` / `php-8.6.0-src`；各树 `ext\gene` 均是指向本仓库 `src/` 的 Junction（8.2-8.5 的 Junction 于 2026-12-07 重建，此前被清理） |
+| configure | 各树一致：`--disable-all --enable-cli --disable-zts --enable-pdo --enable-gene=shared`；x86 构建用同参在 x86 环境重 configure（对象落 `Release\`，与 `x64\Release\` 互不覆盖，但同一树两架构必须串行——顶层 Makefile 共享） |
+| 产物 | 各树 `x64\Release\`（x86 为 `Release\`）下 `php_gene.dll`（x64 ~950-990KB / x86 ~730-760KB）+ `php.exe`/`php8.dll`（冒烟自测用） |
+| 构建编排 | `F:\php_src\build_x64_<ver>.bat` / `build_x86_<ver>.bat`（vcvarsall→phpsdk_setvars→buildconf→configure→清 gene obj→nmake 全流程）；日志 `F:\php_src\build-<ver>-<arch>.log`；六树可并行（i9-13900H 20T/32G，单树全量约 4-5 分钟） |
+| 冒烟脚本 | `F:\php_src\gene_smoke.php`（类注册 + Memory 往返） |
+
+- **本机工具链现状（2026-12-07）**：vswhere 探测不到任何 VS 实例（安装注册信息缺失，php-sdk 的 `phpsdk-vsXX-xXX.bat` 因此失败），但两套 BuildTools 在盘上完整可用——VS2019 `C:\Program Files (x86)\Microsoft Visual Studio\2019\BuildTools`（MSVC 19.29，vs16）与 VS2022 `C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools`（MSVC 19.44，vs17，`cl`/`vcvarsall` 均实测可用）。须绕过 vswhere：任务脚本内直接 `call "<vcvarsall.bat>" amd64`（或 `x86`）再 `call phpsdk_setvars.bat`。`D:\vs2019` 已不存在；VS2026 仍未安装。
+- **按版本选工具链（2026-12-07 起）**：8.1/8.2/8.3 → vs16（匹配官方 vs16 二进制，已用 wampServer PHP 8.1.34/8.2.35 验证可加载）；8.4/8.5/8.6 → vs17——8.4/8.5 与官方 vs17 二进制 ABI 匹配；8.6 官方为 vs18 仍不可用，vs17 产物仅供同工具链自举。注意 2026-12-06 那轮发布的 8.4-8.6 dll 全是 vs16 编译、与官方二进制均不匹配，本轮已修正为 vs17。
+- **ABI 影响**：模块 build ID 含编译器标识且 `strcmp` 严格匹配（`ext/standard/dl.c`）。vs16 产物可直接加载进官方 vs16 二进制；对更高工具链的官方二进制则拒载，需搭配同工具链自举 php.exe（树内已带）或安装对应 VS 重编。
+- **config.nice.bat 自重写陷阱**：configure.js 每次运行都会就地重写 config.nice.bat；若手写内容的版本作为入口被 `call`，cmd 按旧字节偏移续读会执行乱码命令（典型报错 `'e-pdo" "--enable-gene' is not recognized`）。只有内容已是规范化复现脚本时自调用才无害——fresh 树首次 configure 必须直调 `configure.bat`，`build_x64_<ver>.bat` 已按此处理。
+- **最小化构建的回归注意**：`--disable-all` 关闭了 ctype，而 `RouterTest::testRequestIdPolicy` 用 `ctype_xdigit()`——树内 php.exe 直跑 TestRunner 会在该处 fatal 截断（非 gene 缺陷）。完整回归请用 wampServer PHP（ctype/pdo_sqlite/openssl 齐全）+ `-d extension=<新dll>`；OrmTest/DemoLoadTest 的 sqlite 用例在无 pdo_sqlite 时报 `could not find driver`，属环境缺失。
+
 ## 验证与测试
 
 | 范围 | 入口 |
@@ -191,3 +224,13 @@ D:\wampServer-php8.1_x64_nts\bin\php.exe -n -d extension_dir=D:\wampServer-php8.
 - 设置 `GENE_DEMO_LOCAL=1` 后，`config.ini.php` 将数据库切换为 `demo/database/gene_demo.db`（由 `demo/database/init_sqlite.php` 幂等初始化），并将 session driver 和 cache hook 切换为 `localStore`。
 - `Ext\LocalStore` 封装 `Gene\Memory`：数组 key 使用 `mget`，并补充 `delete` 别名；Swoole 入口仅创建 `dbPool`。
 - `linux_swoole_verify.sh --demo` 使用该模式验证 `/healthz`、`/metrics` 和 wrk；web 阶段固定运行仓库内 `demo/`，不依赖外部应用。profile 说明见 `tools/acceptance/README.md`。
+
+### Application::load / Pool / Log 资源
+
+- `load_file()` 仅在导入成功后提交 mtime；失败按 mtime 变化或 5s 节流重试，warning 每个失败 mtime 一次。`cache_easy` 节点不得以裸指针带出缓存锁，走 `file_cache_easy_*` 按键重查 API；表上限 4096（回归：`ConfigLoadTest.php`）。
+- 连接池巡检（`recycleIdle`/`healthCheck`）使用底部游标遍历，不得改回 pop-check-push 栈顶（会重复探活同一连接）。
+- `Pool`/`RedisPool` 的 `maxOverflow`：默认 `-1` 表示等待超时后溢出建连不设上限（旧语义）；设为 `>=0` 时先原子预占，再检查是否超过 `max+maxOverflow`，超出返回 `null` 并发出 `E_WARNING`（判断写成 `reserved - max > maxOverflow`，避免有符号溢出）。显式设置上限后，`gene_pool_get_pdo` / `gene_redis_pool_get` 借用失败会抛异常，不得回退到直连（否则会绕过上限）。
+- 有界扫描必须用 `gene_ht_slot()` 原始槽位游标，预算计入已删除槽；不要用 `HashPosition` API，因为它会在单次调用内跳过任意长的连续墓碑。
+- Memory TTL 扫描：每轮最多访问 256 个槽、删除 64 项，各分区游标续扫；正 TTL `set`、`rateLimit`/`lock` 新键共用扫描计数；时间驱动回收每秒最多一轮：FPM 在 RSHUTDOWN 回收两区；Swoole 在新协程 ctx 分配时只回收业务区，路由区冻结后无锁读取，不得清扫。回归：`LifecycleTest::testMemoryRateLimitTtlReclaim`。
+- `co_contexts` 每次新分配 ctx 时增量探测：最多访问 16 个槽、做 4 次存活探测（packed 表由 `gene_ht_slot` 处理）；`waitWorkerReady` 在协程内用 `Coroutine::sleep` 加单调时钟、指数退避等待，非协程上下文不阻塞。
+- `log_keep_open` 句柄表持有请求级 stream，须在 RSHUTDOWN 销毁；上限 64。

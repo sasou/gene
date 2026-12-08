@@ -1,3 +1,7 @@
 # demo 本地运行产物
 demo/application/Cache/
 demo/database/*.db
+
+# test 运行产物
+test/*.log
+test/test.txt

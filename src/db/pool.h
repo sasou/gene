@@ -23,6 +23,7 @@
 #define GENE_POOL_PROPERTY_MAX       "max"
 #define GENE_POOL_PROPERTY_IDLE_TIME "idleTimeout"
 #define GENE_POOL_PROPERTY_WAIT_TIME "waitTimeout"
+#define GENE_POOL_PROPERTY_MAX_OVERFLOW "maxOverflow"
 #define GENE_POOL_PROPERTY_COUNT     "currentCount"
 #define GENE_POOL_PROPERTY_TIMER_ID  "timerId"
 #define GENE_POOL_PROPERTY_CLOSED    "closed"

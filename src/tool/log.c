@@ -193,13 +193,22 @@ static void gene_log_handle_close(gene_log_handle *h) {
 	}
 }
 
+/* [GENE_FIX:2026-12-02] The table owns its handles (value dtor closes the
+ * stream and frees the entry). Streams come from php_stream_open_wrapper_ex()
+ * without STREAM_OPEN_PERSISTENT, i.e. request-allocated resources, so the
+ * table is torn down in RSHUTDOWN (before the resource list is destroyed);
+ * MSHUTDOWN only sees an already-NULL table. Entries are inserted after a
+ * successful open and capped at GENE_LOG_STREAMS_MAX (oldest closed first). */
+#define GENE_LOG_STREAMS_MAX 64
+
+static void gene_log_handle_dtor(zval *zv) {
+	gene_log_handle *h = (gene_log_handle *)Z_PTR_P(zv);
+	gene_log_handle_close(h);
+	pefree(h, 1);
+}
+
 void gene_log_shutdown_streams(void) {
 	if (gene_log_streams) {
-		gene_log_handle *h;
-		ZEND_HASH_FOREACH_PTR(gene_log_streams, h) {
-			gene_log_handle_close(h);
-			pefree(h, 1);
-		} ZEND_HASH_FOREACH_END();
 		zend_hash_destroy(gene_log_streams);
 		pefree(gene_log_streams, 1);
 		gene_log_streams = NULL;
@@ -207,14 +216,8 @@ void gene_log_shutdown_streams(void) {
 }
 
 static void gene_log_entry_drop(zend_string *path) {
-	gene_log_handle **hp, *h;
-	if (!gene_log_streams) return;
-	hp = (gene_log_handle **)zend_hash_find(gene_log_streams, path);
-	if (hp) {
-		h = *hp;
-		gene_log_handle_close(h);
+	if (gene_log_streams) {
 		zend_hash_del(gene_log_streams, path);
-		pefree(h, 1);
 	}
 }
 
@@ -229,7 +232,7 @@ static int gene_log_write_persistent(zend_string *path, zend_string *line) {
 		if (UNEXPECTED(!gene_log_streams)) {
 			return 0;
 		}
-		zend_hash_init(gene_log_streams, 8, NULL, NULL, 1);
+		zend_hash_init(gene_log_streams, 8, NULL, gene_log_handle_dtor, 1);
 	}
 
 	hp = (gene_log_handle **)zend_hash_find(gene_log_streams, path);
@@ -245,9 +248,35 @@ static int gene_log_write_persistent(zend_string *path, zend_string *line) {
 	}
 
 	if (!h) {
+		php_stream *stream = php_stream_open_wrapper_ex(ZSTR_VAL(path), "a", REPORT_ERRORS, NULL, NULL);
+		if (!stream) {
+			return 0;
+		}
+		while (zend_hash_num_elements(gene_log_streams) >= GENE_LOG_STREAMS_MAX) {
+			HashPosition pos;
+			zend_string *k = NULL;
+			zend_ulong idx;
+			zend_hash_internal_pointer_reset_ex(gene_log_streams, &pos);
+			if (zend_hash_get_current_key_ex(gene_log_streams, &k, &idx, &pos) != HASH_KEY_IS_STRING) break;
+			zend_hash_del(gene_log_streams, k);
+		}
 		h = (gene_log_handle *)pemalloc(sizeof(gene_log_handle), 1);
 		memset(h, 0, sizeof(*h));
 		h->creator_pid = pid;
+		h->stream = stream;
+		php_stream_set_option(h->stream, PHP_STREAM_OPTION_WRITE_BUFFER,
+			PHP_STREAM_BUFFER_NONE, NULL);
+		{
+			zend_stat_t sb;
+			h->last_check = now;
+			if (VCWD_STAT(ZSTR_VAL(path), &sb) == 0) {
+				h->last_size = (zend_long)sb.st_size;
+#ifndef PHP_WIN32
+				h->st_dev = (zend_long)sb.st_dev;
+				h->st_ino = (zend_long)sb.st_ino;
+#endif
+			}
+		}
 		zend_hash_str_update_ptr(gene_log_streams, ZSTR_VAL(path), ZSTR_LEN(path), h);
 	}
 
@@ -278,6 +307,7 @@ static int gene_log_write_persistent(zend_string *path, zend_string *line) {
 	if (!h->stream) {
 		h->stream = php_stream_open_wrapper_ex(ZSTR_VAL(path), "a", REPORT_ERRORS, NULL, NULL);
 		if (!h->stream) {
+			gene_log_entry_drop(path);
 			return 0;
 		}
 		php_stream_set_option(h->stream, PHP_STREAM_OPTION_WRITE_BUFFER,

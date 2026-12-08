@@ -82,6 +82,34 @@ php -d gene.runtime_type=2 -d gene.log_keep_open=1 -d gene.log_reopen_interval=1
 
 池探针沿用 `GENE_MYSQL_*` / `GENE_REDIS_*` 环境变量。`RUN_LOG_ROTATION=0` 可跳过日志探针；关闭 V3 计划时不得跳过。
 
+## 2026-12-06 Swoole 运行时修复专项
+
+`linux_swoole_verify.sh` 现在固定追加以下运行时修复验收阶段（通用 soak 不会压到这些路径）：
+
+- `memory-ttl-runtime`（`swoole_memory_ttl_verify.php`）：写入 2s TTL 的唯一 `Memory::set` / `rateLimit` / `lock` 业务键后停写停读，先确认过期后未触发回收时数量仍未下降，再只通过后续新协程 ctx 分配触发时间驱动回收；再用约 900 个已删除 TTL 键制造墓碑密集哈希表，验证过期键最终清零且单波 ctx 分配耗时低于预算（默认 500ms，可用 `--max-wave-ms` 调整）。判据关注 `business_cache_items` 回到基线；波次耗时是防止无界扫描的工程预算，不是性能基准。
+- `dead-ctx-probe` / `dead-ctx-sweep`（`swoole_dead_ctx_verify.php`）：均以 `gene.swoole_auto_cleanup=0` 运行。probe 模式在高 `co_contexts_max` 下制造不 cleanup 的死协程，再用会 cleanup 的新协程触发增量探测，要求 `co_contexts_probe_reclaimed>0`、最终 `co_contexts_items=0` 且不触发全量 sweep；sweep 模式在低 `co_contexts_max=32` 下触发容量 sweep，要求 `co_contexts_sweep_count>0`、活动长协程数据不丢、最终驻留归零。
+- `readiness-runtime`（`swoole_readiness_verify.php`）：非协程上下文调用 `waitWorkerReady()` 必须快速返回并发出 not-ready warning；协程内延迟约 20ms 调用 `workerReady()`，等待方应按 1ms→50ms 指数退避在后续唤醒点返回，同时 heartbeat 协程继续运行，最后 ready 后再次等待必须接近零耗时。
+- `mysql-pool-overflow` / `redis-pool-overflow`（`swoole_pool_overflow_verify.php`，随 `--mysql` / `--redis` 启用）：以 `max=2`、`waitTimeout=0.2s` 占满连接池，分别验证显式 `maxOverflow=0` 全拒绝、`maxOverflow=1` 只允许 1 个溢出连接、默认缺省 `-1` 保持旧版无限溢出兼容；另用 `max=1,maxOverflow=0` 占住唯一连接后构造 `Gene\Db\Mysql` / `Gene\Cache\Redis` 驱动对象，必须抛出 `direct-connect fallback refused`，不得绕过上限直连。每个借用连接都执行 `SELECT 1` / `PING` 活性命令。
+
+单独运行示例（`GENE_TEST_PHP_ARGS` 可取 `environment.txt` 中同一次验收的扩展加载参数）：
+
+```bash
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 -d gene.swoole_auto_cleanup=0 \
+  tools/acceptance/swoole_memory_ttl_verify.php
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 -d gene.swoole_auto_cleanup=0 \
+  -d gene.co_contexts_max=4096 tools/acceptance/swoole_dead_ctx_verify.php --mode=probe
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 -d gene.swoole_auto_cleanup=0 \
+  -d gene.co_contexts_max=32 tools/acceptance/swoole_dead_ctx_verify.php --mode=sweep
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 \
+  tools/acceptance/swoole_readiness_verify.php
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 \
+  tools/acceptance/swoole_pool_overflow_verify.php --pool=db
+php $GENE_TEST_PHP_ARGS -d gene.runtime_type=2 \
+  tools/acceptance/swoole_pool_overflow_verify.php --pool=redis
+```
+
+`POOL_OVERFLOW_BORROWERS`、`POOL_OVERFLOW_WAIT_TIMEOUT` 与 `RUNTIME_FIX_TIMEOUT` 可在一键脚本中调整；输出文件分别为 `memory-ttl-runtime.json`、`dead-ctx-{probe,sweep}.json`、`readiness-runtime.json` 与 `*-pool-overflow.json`。
+
 ## Linux Swoole 一键验证
 
 在 **Linux** 上构建并跑隔离全测、四组 Swoole 开关矩阵、手动/自动 Context cleanup soak、入口适配验证。发布验收以 Linux 为准。
@@ -241,3 +269,4 @@ bash tools/acceptance/linux_swoole_profile.sh \
 | 2026-09-21 | 同上，PHP 8.1.34 NTS DEBUG，gene 6.2.4 + swoole 6.1.9，MySQL + Redis + demo | **17/17 PASS** | `gene-v3-20260921-212542`；TestRunner **939/939** 且无 `UNCOVERED`（pool lifecycle 真实覆盖）；swoole-matrix digest `856ba31839fa8675`、entry digest `fd1425a4658c643a` 各自组内一致；DB/Redis 池 200×1000 `failures=0`、tx-hygiene `POOL TX HYGIENE OK`；entry-soak 10 万请求 25501 req/s、`co_contexts_items=0`；demo wrk 2m **20120 req/s**（241.7 万请求，0 错误，p50 23.5ms/p99 100ms），worker RSS 平稳。V3 回填见 `plan/Performance-tuning-V2.closed.md` §13.5（原名 `Performance-tuning-V3.md`）。 |
 | 2026-09-21 | 同上，PHP 8.1.34 NTS DEBUG，gene 6.2.5 + swoole 6.1.9，MySQL + Redis + demo | **20/20 PASS** | `gene-v3-20260921-224917`；TestRunner **939/939** 无 `UNCOVERED`；矩阵/entry digest 与上轮逐位一致；两池 `fullQueue`/`recycleInterleave`/`closeInterleave` 生命周期探针全过（满池 waiter ~0.2s 唤醒、close 交错 waiter 收 null、`total=0`）；`log_keep_open=1` rename/copytruncate/SIGKILL 三探针全过（异常退出 100/100 行落盘零丢失）；entry-soak 25546 req/s、`co_contexts_items=0`；demo wrk 1m **19456 req/s**（116.9 万请求，0 错误，p50 24.3ms/p99 99.9ms），RSS ~15.3MB 平稳。两轮 `git_head=unavailable`（线上目录非 git checkout），gene.so SHA-256 `c08aa8c4…`。 |
 | 2026-09-24 | 同上，PHP 8.1.34 NTS DEBUG，gene 6.2.6 + swoole 6.1.9，MySQL + Redis + demo | **20/20 PASS** | `gene-swoole-result-20260924`；TestRunner **989/989**（`failed=0`，SKIP=7 均为环境缺服务：MySQL socket / PG / Redis AUTH，沿用「SKIP 视为通过」约定）；swoole-matrix digest `856ba31839fa8675`、entry digest `fd1425a4658c643a` 各自组内一致且与 6.2.5 逐位相同；entry-soak 10 万请求 19386 req/s、`co_contexts_items=0`、`ctx_pool` 未超限；两池 200×1000 `failures=0`/`commandFailures=0`、生命周期三场景全过（满池 waiter ~0.20s、close 交错 waiter 收 null、`total=0`）、`tx-hygiene` `POOL TX HYGIENE OK`；log-rotation 三探针全过（异常退出 100/100 行落盘）；demo wrk 2m **18708 req/s**（224.7 万请求，0 错误，p50 25.7ms/p99 54.8ms），worker RSS ~13.5MB 平稳（max_request 正常轮换）。`git_head=unavailable`，gene.so SHA-256 `4bb5825a…`。审计 T5 残项本轮仍未覆盖：PG `flip()` 继续 SKIP、协程桶隔离探针未实现 → R4 维持「待验证」，回填见 `audit/AUDIT_REPORT_2026_09_23.md` §十二。 |
+| 2026-11-09 | 同上，PHP 8.1.34 NTS DEBUG，gene 6.2.9 + swoole 6.1.9，MySQL + Redis + demo | **20/20 PASS** | `gene-swoole-result`（/tmp）；TestRunner **1234/1234**（`failed=0`，SKIP=7 均为环境缺服务：MySQL socket / PG / Redis AUTH / php-cgi，沿用「SKIP 视为通过」约定）；swoole-matrix digest `856ba31839fa8675`、entry digest `fd1425a4658c643a` 各自组内一致且与 6.2.4–6.2.6 逐位相同；entry-soak 10 万请求 **23368 req/s**、`co_contexts_items=0`、`ctx_pool` 未超限；两池 200×1000 `failures=0`/`commandFailures=0`、生命周期三场景全过、`tx-hygiene` `POOL TX HYGIENE OK`；log-rotation 三探针全过（异常退出 100/100 行落盘）；context manual/auto 各 10 万请求 `isolationFailures=0`（auto defer=reclaim=100000）；demo wrk 2m **16942 req/s**（203.5 万请求，0 错误，p50 28.6ms/p99 53.7ms），worker RSS ~15.8MB 平稳（max_request 正常轮换）；entry-bench `/json`、`/echo` 单点 rps 抖动为 TIME_WAIT 噪声（非判据）。`git_head=unavailable`，gene.so SHA-256 `aaa29596…`。 |
