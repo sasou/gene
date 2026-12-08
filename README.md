@@ -4,7 +4,7 @@
   <p><strong>将 PHP 框架的关键路径，推进到 C 扩展层。</strong></p>
   <p>面向高并发 API、企业级 Web 应用与 Swoole 常驻服务的高性能全栈框架</p>
 
-[![PHP](https://img.shields.io/badge/PHP-8.0--8.5-777BB4?style=for-the-badge&logo=php&logoColor=white)](https://www.php.net/)
+[![PHP](https://img.shields.io/badge/PHP-8.0--8.6-777BB4?style=for-the-badge&logo=php&logoColor=white)](https://www.php.net/)
 [![Release](https://img.shields.io/badge/Release-6.2.9-2563EB?style=for-the-badge&logo=github&logoColor=white)](https://github.com/sasou/php-gene/releases)
 [![Swoole](https://img.shields.io/badge/Swoole-Ready-16A34A?style=for-the-badge)](https://www.swoole.com/)
 [![License](https://img.shields.io/badge/License-PHP_3.01-0F766E?style=for-the-badge)](http://www.php.net/license/3_01.txt)
@@ -238,7 +238,7 @@ Gene 不使用脱离场景的单一数字承诺性能，而是提供可解释、
 
 | 类型 | 要求 |
 |:---|:---|
-| 🐘 PHP | PHP 8.0–8.5；当前矩阵覆盖 8.1.30、8.2.33、8.3.33、8.4.25、8.5.10 |
+| 🐘 PHP | PHP 8.0–8.6；当前矩阵覆盖 8.1.30、8.2.33、8.3.33、8.4.25、8.5.10、8.6.0 |
 | 🖥️ 平台 | Linux、macOS、Windows |
 | 📦 必需扩展 | PDO（使用数据库能力时） |
 | 🔌 可选扩展 | Swoole、Redis、Memcached，以及对应 PDO 数据库驱动 |

@@ -133,9 +133,20 @@ $fixtureCases = ['/c/7' => '[before]closure:7[after]', '/g' => '[before][guard]g
 $demoCases = ['/healthz', '/no-such-route-xyz', '/'];
 $normalize = function ($s) { return preg_replace('/\d+/', '#', $s); };
 
-$opcache = '-d zend_extension=' . (DIRECTORY_SEPARATOR === '\\' ? 'php_opcache.dll' : 'opcache') . ' -d opcache.enable=1';
+/* PHP 8.6 builds OPcache in; only load it as a module when the plain binary
+ * lacks it (older PHP), otherwise the duplicate load emits a startup warning. */
+$opcache = null;
+$probeFile = tempnam(sys_get_temp_dir(), 'fcgiop') . '.php';
+file_put_contents($probeFile, '<?php echo function_exists("opcache_get_status") ? "Y" : "N";');
+foreach (['', DIRECTORY_SEPARATOR === '\\' ? 'php_opcache.dll' : 'opcache'] as $so) {
+    $try = ($so === '' ? '' : "-d zend_extension=$so ") . '-d opcache.enable=1';
+    $out = (string)shell_exec(escapeshellarg($cgi) . " -q $args $try " . escapeshellarg($probeFile) . ' 2>&1');
+    if (substr(trim($out), -1) === 'Y') { $opcache = $try; break; }
+}
+@unlink($probeFile);
+echo 'opcache: ' . ($opcache === null ? 'unavailable (compile=1 combinations skipped)' : ($so === '' ? 'built-in' : 'loaded as module')) . "\n";
 $matrix = [];
-foreach ([0, 1] as $compile) {
+foreach ($opcache === null ? [0] : [0, 1] as $compile) {
     foreach ([0, 1] as $zc) {
         $matrix["compile=$compile,zero_copy=$zc"] = "$opcache -d gene.route_eval_compile=$compile -d gene.memory_business_zero_copy=$zc";
     }
@@ -156,15 +167,25 @@ foreach ($matrix as $label => $ini) {
     $digest = '';
     foreach ($fixtureCases as $uri => $expect) {
         $bad = 0;
-        $last = null;
+        $seen = [];
         for ($i = 0; $i < 5; $i++) {
             [$body, $stats] = split_stats((string)fcgi_request($port, req_params("$fixture/index.php", $uri)));
             if ($body !== $expect) $bad++;
-            $last = $stats;
+            $seen[] = $stats;
             $digest .= $body;
         }
         echo ($bad ? '✗' : '✓') . " [$label] fixture $uri x5" . ($bad ? " ($bad wrong)" : '') . "\n";
         $fail += $bad ? 1 : 0;
+        if ($uri !== '/s') {
+            /* Counters are cumulative per worker: requests 2..5 must all take
+             * the expected path (the first request may still compile). */
+            $d = function ($k) use ($seen) { return ($seen[4][$k] ?? 0) - ($seen[0][$k] ?? 0); };
+            $compiled = strpos($label, 'compile=1') === 0;
+            $ok = $compiled ? ($d('compiled') === 4 && $d('eval') === 0) : ($d('eval') === 4 && $d('compiled') === 0);
+            printf("%s [%s] fixture %s uses %s path (eval +%d, compiled +%d)\n", $ok ? '✓' : '✗', $label, $uri,
+                $compiled ? 'compiled' : 'eval', $d('eval'), $d('compiled'));
+            $fail += $ok ? 0 : 1;
+        }
     }
     foreach ($demoCases as $uri) {
         $bodies = [];

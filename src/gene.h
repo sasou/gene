@@ -20,7 +20,7 @@
  extern zend_module_entry gene_module_entry;
  #define phpext_gene_ptr &gene_module_entry
  
- #define PHP_GENE_VERSION "6.2.9"
+ #define PHP_GENE_VERSION "6.2.10"
  
  #ifdef PHP_WIN32
  #	define PHP_GENE_API __declspec(dllexport)
@@ -119,6 +119,16 @@ static inline uint64_t gene_hrtime(void) {
 	return 0;
 #endif
 }
+
+/* PHP 8.6 removed INI_BOOL()/INI_INT()/INI_STR()/INI_FLT(); the sanctioned
+ * replacement is zend_ini_*_literal(). INI_BOOL("x") was (bool)zend_ini_long(),
+ * zend_ini_bool_literal() additionally accepts true/yes/on — both cover the
+ * 0/1 values opcache ships with, and NULL (unknown entry) is false either way. */
+#if PHP_VERSION_ID >= 80600
+#define GENE_INI_BOOL(name) zend_ini_bool_literal(name)
+#else
+#define GENE_INI_BOOL(name) INI_BOOL(name)
+#endif
 
 #define gene_object zend_object
  #define gene_strip_obj(o) Z_OBJ_P(o)
@@ -459,6 +469,9 @@ zend_bool co_contexts_cap_warned;
 zend_ulong co_ctx_allocs_since_sweep;
 zend_ulong co_contexts_sweep_mark;
 zend_ulong co_contexts_sweep_skipped;
+/* [GENE_FIX:2026-12-06] Incremental dead-ctx probe cursor and reclaim count. */
+HashPosition co_contexts_probe_pos;
+zend_ulong co_contexts_probe_reclaimed;
 /* [GENE_FEATURE:2026-07-30 F1] Opt-in Swoole coroutine defer auto-cleanup.
  * When enabled (gene.swoole_auto_cleanup=1, default off), the first ctx
  * allocation inside a coroutine registers a one-shot Swoole\Coroutine::defer
@@ -520,6 +533,10 @@ zend_ulong memory_cache_miss;
 /* [GENE_FIX:2026-08-07-5 N3] Write counter driving the sampling sweep of the
  * TTL expiry table (see gene_memory_expiry_sweep_nolock). */
 zend_ulong memory_expiry_sweep_ctr;
+/* [GENE_FIX:2026-12-06] Resume cursor per partition (0=route, 1=business)
+ * and last FPM request-end reclaim second. */
+HashPosition memory_expiry_sweep_pos[2];
+zend_long memory_expiry_sweep_last;
 /* [GENE_FEATURE:2026-07-30 F2] Cumulative request telemetry for
  * Gene\Monitor::stats(). Incremented in Application::run(). */
 zend_ulong request_count;
@@ -534,6 +551,7 @@ HashTable *validate_ext;
  * Populated from php.ini — do NOT zero in php_gene_init_globals. */
 zend_long cache_easy_ttl;
 zend_ulong cache_easy_expired;
+	zend_ulong cache_easy_evicted;
 /* [GENE_FEATURE:2026-08-07 F1-7b] Slow-query telemetry. slow_query_ms comes
  * from php.ini (gene.slow_query_ms, milliseconds, 0 = disabled) — do NOT
  * zero in php_gene_init_globals. When enabled, gene_pdo_exec /
@@ -746,6 +764,37 @@ zend_class_entry *gene_lookup_class_str(const char *name, size_t len);
 void gene_build_url(zval *return_value, const char *path_str, size_t path_len, const char *lang, size_t lang_len);
 void gene_get_path(zval *return_value, zend_bool without_lang);
 void gene_get_router_uri(zval *return_value);
+
+/* [GENE_FIX:2026-12-06] Read one raw hash slot (live or deleted). Bounded
+ * scanners advance their own cursor slot by slot so the budget counts every
+ * slot touched; the HashPosition API skips runs of deleted slots inside a
+ * single call and would make "N entries per pass" unbounded on sparse tables.
+ * Handles PHP 8.2+ packed tables (zval array, no Bucket). Caller ensures
+ * idx < ht->nNumUsed. Returns 1 for a live slot. */
+static zend_always_inline int gene_ht_slot(HashTable *ht, uint32_t idx,
+		zend_string **key, zend_ulong *h, zval **zv) {
+	Bucket *p;
+#if PHP_VERSION_ID >= 80200
+	if (HT_IS_PACKED(ht)) {
+		zval *z = ht->arPacked + idx;
+		if (Z_ISUNDEF_P(z)) {
+			return 0;
+		}
+		*key = NULL;
+		*h = idx;
+		*zv = z;
+		return 1;
+	}
+#endif
+	p = ht->arData + idx;
+	if (Z_ISUNDEF(p->val)) {
+		return 0;
+	}
+	*key = p->key;
+	*h = p->h;
+	*zv = &p->val;
+	return 1;
+}
 
 #endif	/* PHP_GENE_H */
  

@@ -4,7 +4,7 @@
   <p><strong>Move PHP's critical framework paths into the C extension layer.</strong></p>
   <p>A high-performance full-stack framework for concurrent APIs, enterprise web applications, and resident Swoole services</p>
 
-[![PHP](https://img.shields.io/badge/PHP-8.0--8.5-777BB4?style=for-the-badge&logo=php&logoColor=white)](https://www.php.net/)
+[![PHP](https://img.shields.io/badge/PHP-8.0--8.6-777BB4?style=for-the-badge&logo=php&logoColor=white)](https://www.php.net/)
 [![Release](https://img.shields.io/badge/Release-6.2.9-2563EB?style=for-the-badge&logo=github&logoColor=white)](https://github.com/sasou/php-gene/releases)
 [![Swoole](https://img.shields.io/badge/Swoole-Ready-16A34A?style=for-the-badge)](https://www.swoole.com/)
 [![License](https://img.shields.io/badge/License-PHP_3.01-0F766E?style=for-the-badge)](http://www.php.net/license/3_01.txt)
@@ -238,7 +238,7 @@ Actual throughput depends on hardware, PHP/Swoole versions, kernel tuning, datab
 
 | Type | Requirement |
 |:---|:---|
-| 🐘 PHP | PHP 8.0–8.5; current matrix covers 8.1.30, 8.2.33, 8.3.33, 8.4.25, and 8.5.10 |
+| 🐘 PHP | PHP 8.0–8.6; current matrix covers 8.1.30, 8.2.33, 8.3.33, 8.4.25, 8.5.10, and 8.6.0 |
 | 🖥️ Platforms | Linux, macOS, Windows |
 | 📦 Required extension | PDO when using database capabilities |
 | 🔌 Optional extensions | Swoole, Redis, Memcached, and the relevant PDO database drivers |

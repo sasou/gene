@@ -801,11 +801,11 @@ static void gene_route_prog_node_dtor(zval *zv) {
 }
 
 static int gene_route_opcache_active(void) {
-	if (!zend_get_extension("Zend OPcache") || !INI_BOOL("opcache.enable")) {
+	if (!zend_get_extension("Zend OPcache") || !GENE_INI_BOOL("opcache.enable")) {
 		return 0;
 	}
 	if (strcmp(sapi_module.name, "cli") == 0 || strcmp(sapi_module.name, "phpdbg") == 0) {
-		return INI_BOOL("opcache.enable_cli") ? 1 : 0;
+		return GENE_INI_BOOL("opcache.enable_cli") ? 1 : 0;
 	}
 	return 1;
 }

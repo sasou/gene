@@ -1,6 +1,22 @@
 # Gene Framework Changelog
 
-## [Unreleased]
+## [6.2.10]
+
+### 🐘 PHP 8.6 适配
+
+- **`XtOffsetOf` → `offsetof`**（`db/pool.c`、`cache/redis_pool.c` 共 4 处）：PHP 8.6 移除了 `XtOffsetOf()` 别名；`offsetof` 为 C 标准写法，全版本等价。
+- **`INI_BOOL` → `GENE_INI_BOOL` 兼容宏**（`gene.h` 新增，`router/router.c` opcache 探测 2 处）：PHP 8.6 移除 `INI_STR/INI_INT/INI_FLT/INI_BOOL` 系列宏，8.6 走 `zend_ini_bool_literal()`（NULL 安全，语义覆盖 0/1 配置），旧版本保持 `INI_BOOL`。
+- **`zend_ini_string_ex` 返回值 const 化**（`tool/monitor.c` 4 处）：PHP 8.6 起返回 `const char *`，局部变量改为 `const char *` 消除 C4090 告警；旧版本 `char *` 向 const 隐式转换，全版本零告警。
+- **demo 用户态代码清理**：`Ext\Parsedown` 3 处隐式可空参数改显式 `?array`（8.4 起弃用），`Ext\Queue\Beanstalk` 11 处 `(integer)` 非规范类型转换改 `(int)`（8.6 起弃用）；`test/BenchmarkTest.php` 的 `is_double()` 改 `is_float()`（8.6 起弃用）。行为不变。
+- **其余 8.6 移除/变更项经盘点确认不受影响**：`zend_compile_string` 三参签名与 8.2+ 一致、`php_pcre_match_impl` 签名与 8.5 一致、`curl_share_init_persistent` 仍在、gene 未使用下划线流函数/`zval_dtor`/`ZVAL_IS_NULL`/`%p` 后跟字母数字的格式化串/session PS 钩子/`arg_info` 布局/`EG(in_autoload)` 等。
+- **验证**：PHP 8.6.0 x64 NTS（本机 vs17 自举构建 + sqlite/ctype）`TestRunner` 全量 **1241/1241 通过**（含 OrmTest 206、PerfV3 php-cgi 路由编译 22 项、DemoLoad sqlite 全链路）；PHP 8.1/8.5 回退编译零告警。Windows 分发注意：官方 php.net 8.6 二进制为 **vs18** 工具链，模块构建 ID 严格匹配——vs17 产物不能加载进官方二进制，面向官方二进制的 Windows 发布构建须使用 Visual Studio 2026。
+
+### 🔧 修复（2026-12 审查四项缺陷，`plan/framework-review-2026-12.md` §5）
+
+- **两池巡检重访栈顶**：`recycleIdle`（PDO/Redis）与 PDO `healthCheck()` 改为底部游标遍历——从最老端取候选、存活者原位放回后游标上移，每 tick 每连接至多探活一次；修复旧 pop-check-push 栈顶法重复探活同一连接的问题，`healthCheck()` 的 alive/dead 现为真实覆盖计数。
+- **`load_file()` 失败也提交 mtime**：mtime 仅在导入成功后提交，失败按 mtime 变化或 5s 节流重试、每个失败 mtime 只 warning 一次；修复旧版把失败当成命中、同 mtime 的暂时性失败不再重试的问题。
+- **`cache_easy` 内存所有权**：旧版 TTL 删除不释放 `filenode` 节点与持久键（随过期次数泄漏）且条目无界保留；裸指针接口删除，改为锁内 `snapshot/claim/insert/commit/release` 按键重查，导入执行不持锁，TTL 删除与销毁完整回收；容量上限 4096，满时按插入序淘汰空闲项（计数 `cache_easy_evicted`）。
+- **`log_keep_open` 生命周期**：旧版持久表持有请求分配的 stream（PHP 请求资源清理后模块关闭阶段引用悬垂）且无容量上限；现句柄表加 value dtor、上限 64（最老先关）、仅在打开成功后插表，表在 RSHUTDOWN 销毁。
 
 ## [6.2.9]
 

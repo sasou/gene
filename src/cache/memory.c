@@ -286,7 +286,7 @@ void gene_memory_init() {
 	}
 	if (!GENE_G(cache_easy)) {
 		PALLOC_HASHTABLE(GENE_G(cache_easy));
-		zend_hash_init(GENE_G(cache_easy), 8, NULL, NULL, 1);
+		zend_hash_init(GENE_G(cache_easy), 8, NULL, gene_file_cache_easy_dtor, 1);
 	}
 	if (!GENE_G(cache_expiry)) {
 		PALLOC_HASHTABLE(GENE_G(cache_expiry));
@@ -700,29 +700,47 @@ static int gene_memory_del_core(const char *keyString, size_t keyString_len) {
  * scans the expiry table and drops up to 64 expired entries per pass, so the
  * worst-case growth between sweeps stays bounded. In Swoole the gate in
  * gene_memory_write_allowed() already stops TTL writes after the freeze, so
- * this only ever runs while writes are allowed. */
+ * this only ever runs while writes are allowed.
+ * [GENE_FIX:2026-12-06] The pass is now bounded by buckets VISITED (not only
+ * by keys deleted) and resumes from a per-partition cursor, so a large table
+ * of long-lived TTL entries costs at most SWEEP_VISIT bucket checks per pass
+ * while still being covered round-robin. rateLimit()/lock() inserts tick the
+ * same counter, and FPM RSHUTDOWN runs one throttled pass per second so keys
+ * expire even after TTL writes stop (gene_memory_expiry_reclaim). */
 #define GENE_MEMORY_EXPIRY_SWEEP_INTERVAL 32
 #define GENE_MEMORY_EXPIRY_SWEEP_BATCH 64
+#define GENE_MEMORY_EXPIRY_SWEEP_VISIT 256
 static void gene_cache_lru_remove_nolock(const char *keyString, size_t keyString_len);
 static void gene_memory_expiry_sweep_nolock(void) {
 	HashTable *expiry = GENE_MEMORY_EXPIRY_TABLE();
 	zend_string *keys[GENE_MEMORY_EXPIRY_SWEEP_BATCH];
-	uint32_t n = 0;
+	uint32_t n = 0, visited = 0, used, idx;
+	HashPosition *cursor;
 	zend_string *k;
+	zend_ulong h;
 	zval *zv;
 	zend_long now;
 	if (!expiry || zend_hash_num_elements(expiry) == 0) {
 		return;
 	}
+	used = expiry->nNumUsed;
+	cursor = &GENE_G(memory_expiry_sweep_pos)[GENE_MEMORY_IS_BUSINESS() ? 1 : 0];
 	now = (zend_long)time(NULL);
-	ZEND_HASH_FOREACH_STR_KEY_VAL(expiry, k, zv) {
-		if (k && Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) <= now) {
-			keys[n++] = zend_string_copy(k);
-			if (n == GENE_MEMORY_EXPIRY_SWEEP_BATCH) {
-				break;
-			}
+	/* Budget counts raw slots (live + deleted), capped at one full lap. */
+	while (visited < GENE_MEMORY_EXPIRY_SWEEP_VISIT && visited < used) {
+		if (*cursor >= used) {
+			*cursor = 0;
 		}
-	} ZEND_HASH_FOREACH_END();
+		idx = (*cursor)++;
+		visited++;
+		if (gene_ht_slot(expiry, idx, &k, &h, &zv) && k
+				&& Z_TYPE_P(zv) == IS_LONG && Z_LVAL_P(zv) <= now) {
+			keys[n++] = zend_string_copy(k);
+		}
+		if (n == GENE_MEMORY_EXPIRY_SWEEP_BATCH) {
+			break;
+		}
+	}
 	while (n > 0) {
 		n--;
 		/* gene_memory_del_core also removes the key from the expiry table. */
@@ -730,6 +748,38 @@ static void gene_memory_expiry_sweep_nolock(void) {
 			gene_cache_lru_remove_nolock(ZSTR_VAL(keys[n]), ZSTR_LEN(keys[n]));
 		}
 		zend_string_release(keys[n]);
+	}
+}
+
+/* Count one TTL insert; every SWEEP_INTERVAL-th runs a bounded pass. WRLOCK held. */
+static zend_always_inline void gene_memory_expiry_tick_nolock(void) {
+	if (++GENE_G(memory_expiry_sweep_ctr) % GENE_MEMORY_EXPIRY_SWEEP_INTERVAL == 0) {
+		gene_memory_expiry_sweep_nolock();
+	}
+}
+
+/* Time-driven reclaim: one bounded pass per partition, at most once per
+ * second. FPM calls it at RSHUTDOWN; Swoole calls it on coroutine ctx
+ * allocation and sweeps only the business partition (always lock-protected;
+ * every Memory/Cache request-time write lands there), never the route
+ * partition, whose readers are lock-free after the freeze. */
+void gene_memory_expiry_reclaim(void) {
+	zend_long now = (zend_long)time(NULL);
+	if (GENE_G(memory_expiry_sweep_last) == now) {
+		return;
+	}
+	GENE_G(memory_expiry_sweep_last) = now;
+	if (GENE_G(runtime_type) < 2 && GENE_G(cache_expiry) && zend_hash_num_elements(GENE_G(cache_expiry)) > 0) {
+		GENE_CACHE_WRLOCK();
+		gene_memory_expiry_sweep_nolock();
+		GENE_CACHE_WRUNLOCK();
+	}
+	if (GENE_G(business_cache_expiry) && zend_hash_num_elements(GENE_G(business_cache_expiry)) > 0) {
+		GENE_G(cache_layer_memory_write_depth)++;
+		GENE_CACHE_WRLOCK();
+		gene_memory_expiry_sweep_nolock();
+		GENE_CACHE_WRUNLOCK();
+		GENE_G(cache_layer_memory_write_depth)--;
 	}
 }
 
@@ -976,8 +1026,8 @@ void gene_memory_set(char *keyString, size_t keyString_len, zval *zvalue,
 		gene_memory_set_expiry_nolock(keyString, keyString_len, validity);
 		/* [GENE_FIX:2026-08-07-5 N3] Periodically reclaim expired TTL entries
 		 * that were written but never read again (closes the FPM growth path). */
-		if (validity > 0 && ++GENE_G(memory_expiry_sweep_ctr) % GENE_MEMORY_EXPIRY_SWEEP_INTERVAL == 0) {
-			gene_memory_expiry_sweep_nolock();
+		if (validity > 0) {
+			gene_memory_expiry_tick_nolock();
 		}
 	copyval = zend_symtable_str_find(GENE_MEMORY_TABLE(), keyString, keyString_len);
 	if (copyval == NULL) {
@@ -1162,38 +1212,121 @@ zval * gene_memory_get_by_config(char *keyString, size_t keyString_len, char *pa
 }
 /* }}} */
 
-/** {{{ filenode * file_cache_get_easy(char *keyString, int keyString_len)
- */
-filenode * file_cache_get_easy(char *keyString, size_t keyString_len) {
-	filenode *result;
+/* [GENE_FIX:2026-12-02] cache_easy ownership: the table owns both the
+ * filenode (value dtor) and its plain refcounted persistent key (created by
+ * zend_hash_str_update_mem), so TTL/capacity deletes free everything. No
+ * filenode pointer ever escapes the cache lock: callers work on copies and
+ * re-find by key for every state transition. */
+void gene_file_cache_easy_dtor(zval *zv) {
+	pefree(Z_PTR_P(zv), 1);
+}
+
+/** {{{ file_cache_easy_snapshot: copy the node under the read lock */
+bool file_cache_easy_snapshot(const char *key, size_t len, filenode *out) {
+	filenode *p;
 	GENE_CACHE_RDLOCK();
-	result = zend_hash_str_find_ptr(GENE_G(cache_easy), keyString, keyString_len);
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p) *out = *p;
 	GENE_CACHE_RDUNLOCK();
-	return result;
+	return p != NULL;
 }
 /* }}} */
 
-/** {{{ void file_cache_set_val(char *val, size_t keyString_len, int times, zend_long validity)
- */
-void file_cache_set_val(char *val, size_t keyString_len, zend_long times,
-		zend_long validity) {
-	filenode n;
-	zend_string *key;
-	if (UNEXPECTED(!gene_memory_write_allowed("file cache update"))) {
-		return;
-	}
-	n.stime = time(NULL);
-	n.ftime = times;
-	n.validity = validity;
-	n.status = 0;
-	key = gene_str_persistent(val, keyString_len);
+/** {{{ file_cache_easy_claim: atomically take the reload slot of an existing,
+ * idle node (status 0 -> 1, refresh stime/validity). Returns 0 when the node
+ * vanished or another loader already holds it. */
+bool file_cache_easy_claim(const char *key, size_t len, zend_long now, zend_long validity, filenode *out) {
+	filenode *p;
+	bool ok = 0;
 	GENE_CACHE_WRLOCK();
-	zend_hash_update_mem(GENE_G(cache_easy), key, &n, sizeof(filenode));
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p && p->status == 0) {
+		p->status = 1;
+		p->stime = now;
+		p->validity = validity;
+		*out = *p;
+		ok = 1;
+	}
 	GENE_CACHE_WRUNLOCK();
-	/* zend_hash_update_mem calls zend_hash_update internally, which
-	 * increments the key's refcount. For persistent interned strings,
-	 * zend_string_release is a no-op, so we must NOT pefree the key here.
-	 * The key will be freed when the HashTable is destroyed. */
+	return ok;
+}
+/* }}} */
+
+/** {{{ file_cache_easy_insert: insert a claimed (status=1) node for a new key.
+ * Bounded by GENE_FILE_CACHE_EASY_MAX; when full, up to
+ * GENE_FILE_CACHE_EASY_SWEEP idle entries are evicted oldest-first. Returns
+ * 0 if the key is already present or no slot could be freed (the caller then
+ * imports uncached). */
+bool file_cache_easy_insert(const char *key, size_t len, const filenode *n) {
+	HashTable *ht = GENE_G(cache_easy);
+	bool ok = 0;
+	GENE_CACHE_WRLOCK();
+	if (!zend_hash_str_exists(ht, key, len)) {
+		if (zend_hash_num_elements(ht) >= GENE_FILE_CACHE_EASY_MAX) {
+			uint32_t budget = GENE_FILE_CACHE_EASY_SWEEP;
+			HashPosition pos;
+			zend_hash_internal_pointer_reset_ex(ht, &pos);
+			while (budget-- > 0) {
+				zval *zv = zend_hash_get_current_data_ex(ht, &pos);
+				if (!zv) break;
+				if (((filenode *)Z_PTR_P(zv))->status == 0) {
+					zend_string *k = NULL;
+					zend_ulong idx;
+					zend_hash_get_current_key_ex(ht, &k, &idx, &pos);
+					zend_hash_move_forward_ex(ht, &pos);
+					if (k) zend_hash_del(ht, k);
+					GENE_G(cache_easy_evicted)++;
+				} else {
+					zend_hash_move_forward_ex(ht, &pos);
+				}
+			}
+		}
+		if (zend_hash_num_elements(ht) < GENE_FILE_CACHE_EASY_MAX) {
+			ok = zend_hash_str_update_mem(ht, key, len, (void *)n, sizeof(filenode)) != NULL;
+		}
+	}
+	GENE_CACHE_WRUNLOCK();
+	return ok;
+}
+/* }}} */
+
+/** {{{ file_cache_easy_commit: release the reload slot and publish the result */
+void file_cache_easy_commit(const char *key, size_t len, zend_long ftime, zend_long fmtime, zend_long ftry) {
+	filenode *p;
+	GENE_CACHE_WRLOCK();
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p) {
+		p->ftime = ftime;
+		p->fmtime = fmtime;
+		p->ftry = ftry;
+		p->status = 0;
+	}
+	GENE_CACHE_WRUNLOCK();
+}
+/* }}} */
+
+/** {{{ file_cache_easy_release: drop the reload slot without changing state */
+void file_cache_easy_release(const char *key, size_t len) {
+	filenode *p;
+	GENE_CACHE_WRLOCK();
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p) p->status = 0;
+	GENE_CACHE_WRUNLOCK();
+}
+/* }}} */
+
+/** {{{ file_cache_easy_expire: TTL delete, only if the node is idle and still stale */
+bool file_cache_easy_expire(const char *key, size_t len, zend_long now, zend_long ttl) {
+	filenode *p;
+	bool del = 0;
+	GENE_CACHE_WRLOCK();
+	p = zend_hash_str_find_ptr(GENE_G(cache_easy), key, len);
+	if (p && p->status == 0 && (now - p->stime) > ttl) {
+		zend_hash_str_del(GENE_G(cache_easy), key, len);
+		del = 1;
+	}
+	GENE_CACHE_WRUNLOCK();
+	return del;
 }
 /* }}} */
 
@@ -1836,6 +1969,7 @@ PHP_METHOD(gene_memory, rateLimit) {
 		pkey = gene_str_persistent(router_e, router_e_len);
 		gene_symtable_update(GENE_MEMORY_TABLE(), pkey, &one);
 		gene_memory_set_expiry_nolock(router_e, router_e_len, window);
+		gene_memory_expiry_tick_nolock();
 		allowed = 1;
 	} else if (Z_TYPE_P(copyval) == IS_LONG) {
 		n = Z_LVAL_P(copyval);
@@ -1906,6 +2040,7 @@ PHP_METHOD(gene_memory, lock) {
 		pkey = gene_str_persistent(router_e, router_e_len);
 		gene_symtable_update(GENE_MEMORY_TABLE(), pkey, &tok);
 		gene_memory_set_expiry_nolock(router_e, router_e_len, ttl);
+		gene_memory_expiry_tick_nolock();
 		ok = 1;
 		if (GENE_G(cache_max_items) > 0) {
 			gene_cache_lru_touch_nolock(router_e, router_e_len);

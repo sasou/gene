@@ -198,7 +198,7 @@ class Beanstalk {
 		switch ($status) {
 			case 'INSERTED':
 			case 'BURIED':
-				return (integer) strtok(' '); // job id
+				return (int) strtok(' '); // job id
 			case 'EXPECTED_CRLF':
 			case 'JOB_TOO_BIG':
 			default:
@@ -265,8 +265,8 @@ class Beanstalk {
 		switch ($status) {
 			case 'RESERVED':
 				return [
-					'id' => (integer) strtok(' '),
-					'body' => $this->_read((integer) strtok(' '))
+					'id' => (int) strtok(' '),
+					'body' => $this->_read((int) strtok(' '))
 				];
 			case 'DEADLINE_SOON':
 			case 'TIMED_OUT':
@@ -363,7 +363,7 @@ class Beanstalk {
 		$status = strtok($this->_read(), ' ');
 		switch ($status) {
 			case 'WATCHING':
-				return (integer) strtok(' ');
+				return (int) strtok(' ');
 			default:
 				$this->_error($status);
 				return false;
@@ -380,7 +380,7 @@ class Beanstalk {
 		$status = strtok($this->_read(), ' ');
 		switch ($status) {
 			case 'WATCHING':
-				return (integer) strtok(' ');
+				return (int) strtok(' ');
 			case 'NOT_IGNORED':
 			default:
 				$this->_error($status);
@@ -435,8 +435,8 @@ class Beanstalk {
 		switch ($status) {
 			case 'FOUND':
 				return [
-					'id' => (integer) strtok(' '),
-					'body' => $this->_read((integer) strtok(' '))
+					'id' => (int) strtok(' '),
+					'body' => $this->_read((int) strtok(' '))
 				];
 			case 'NOT_FOUND':
 			default:
@@ -458,7 +458,7 @@ class Beanstalk {
 		$status = strtok($this->_read(), ' ');
 		switch ($status) {
 			case 'KICKED':
-				return (integer) strtok(' ');
+				return (int) strtok(' ');
 			default:
 				$this->_error($status);
 				return false;
@@ -559,7 +559,7 @@ class Beanstalk {
 		$status = strtok($this->_read(), ' ');
 		switch ($status) {
 			case 'OK':
-				$data = $this->_read((integer) strtok(' '));
+				$data = $this->_read((int) strtok(' '));
 				return $decode ? $this->_decode($data) : $data;
 			default:
 				$this->_error($status);
@@ -584,7 +584,7 @@ class Beanstalk {
 				$value = ltrim($value, ' ');
 			}
 			if (is_numeric($value)) {
-				$value = (integer) $value == $value ? (integer) $value : (float) $value;
+				$value = (int) $value == $value ? (int) $value : (float) $value;
 			}
 			$result[$key] = $value;
 		}
