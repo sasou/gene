@@ -1,4 +1,19 @@
-# Gene Framework Changelog
+﻿# Gene Framework Changelog
+
+## [6.2.11]
+
+### ⚡ 并发与内存优化（请求热路径 + 八模块）
+
+- **request 请求上下文**：`initSwoole` 的 `ctx->path` 按 `?` 前实际路径长度分配（`strcspn`+`estrndup`），不再为查询字符串预留内存——64KB/1MB 查询串下净增量归零；`gene_request_input_invalidate` 与快照 restore 空栈路径不再提前物化冷块。
+- **修复快照恢复残留**：`Request::restore()` 后 `Request::server()` 可能读到内层 scope 的缓存 CGI 视图（header 串层）；恢复快照时同步失效 SERVER_VIEW，回归见 `RequestHeaderTest`。
+- **router 语言探测免拷贝**：`get_path_router_init` 首段语言识别改为原地扫描（`strcspn`），消除每请求一次完整路径 `str_init`+`efree`；`gene.c` 两处 lang 只读访问不再物化冷块。
+- **memory**：`mget` 结果数组预分配容量（上限 1024），减少批量读取的哈希表扩容。
+- **di**：合并 `gene_request_ctx()` 查找，别名注册表命中提前返回，减少每次 DI 解析的引用计数与重复哈希操作。
+- **db pool**：`Pool::get` 空闲连接命中时跳过 max 属性读取与重试预算计算，命中路径零属性查找；修正重试上限有符号溢出。
+- **orm**：`Query` 链式构建在独占 ops 数组（refcount=1 且非 immutable）上原地追加，消除每次追加的整表复制——连续 N 个条件由 O(n²) 降为摊销 O(n)；克隆语义经 COW 保持不变。
+- **response**：SSE 帧 `smart_str` 预分配完整单行容量，减少扩容与数据搬移。
+- **log**：`request_id` 合并仅在缺省时复制上下文，存在时不复制；数组复制改 `zend_array_dup` 单次分配。
+- **验证**：PHP 8.2 NTS x64 `TestRunner` 全量通过（OrmTest 206/206、LogTest 62/62、SwooleEntryTest 35/35、PerfV3Test 49/49、RequestHeaderTest 18/18）。
 
 ## [6.2.10]
 
