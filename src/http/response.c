@@ -1048,6 +1048,8 @@ PHP_METHOD(gene_response, sseEvent) {
 		payload = zval_get_string(data);
 		own_payload = 1;
 	}
+	/* Reserve the complete single-line SSE frame before appending JSON. */
+	smart_str_alloc(&buf, ZSTR_LEN(event) + ZSTR_LEN(payload) + sizeof("event: \ndata: \n\n") - 1, 0);
 	smart_str_appends(&buf, "event: ");
 	smart_str_append(&buf, event);
 	smart_str_appendc(&buf, '\n');

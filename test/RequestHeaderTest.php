@@ -94,5 +94,12 @@ if (isset($_SERVER['HTTP_X_CLI_TEST'])) {
     echo "- SKIP real-\$_SERVER check (set env HTTP_X_CLI_TEST to enable)\n";
 }
 
+$req->init(null, null, null, [], null, null, null, ['x-scope' => 'outer']);
+Request::snapshot();
+$req->init(null, null, null, [], null, null, null, ['x-scope' => 'inner']);
+check('inner server view', (Request::server()['HTTP_X_SCOPE'] ?? null) === 'inner');
+check('restore request snapshot', Request::restore());
+check('server view follows restored headers', (Request::server()['HTTP_X_SCOPE'] ?? null) === 'outer');
+
 echo "\n=== " . ($fail ? "$fail FAIL" : "all PASS") . " ===\n";
 exit($fail ? 1 : 0);

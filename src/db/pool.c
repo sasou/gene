@@ -854,27 +854,25 @@ PHP_METHOD(gene_pool, get)
         RETURN_NULL();
     }
 
-    max_retries = pool_get_max(self) + 2;
+    /* An idle hit needs neither a max property lookup nor a retry budget. */
+    max_retries = ZEND_LONG_MAX;
 
     while (retries < max_retries) {
-        /* 1. Try to pop from the idle queue only when it is non-empty. No
-         * coroutine yield occurs between isEmpty() and pop(), so another
-         * borrower cannot consume the item in that interval. */
+        /* The native idle stack cannot yield between the closed check and pop. */
         {
             zval conn;
             zend_long last_used;
-            if (pool_idle_pop(GENE_POOL_OBJ(self), &conn, &last_used)) {
-                if (pool_is_closed(self)) {
-                    zval_ptr_dtor(&conn);
-                    RETURN_NULL();
-                }
-                if (Z_TYPE(conn) == IS_OBJECT) {
-                    /* Skip liveness check - dead connections are handled
-                     * by the caller (catch - remove - re-get) and by
-                     * the periodic recycleIdle() timer. */
-                    RETVAL_ZVAL(&conn, 0, 0);
-                    return;
-                }
+            if (retries && pool_is_closed(self)) RETURN_NULL();
+            bool popped = pool_idle_pop(GENE_POOL_OBJ(self), &conn, &last_used);
+            if (popped && Z_TYPE(conn) == IS_OBJECT) {
+                RETVAL_ZVAL(&conn, 0, 0);
+                return;
+            }
+            if (!retries) {
+                zend_long max = pool_get_max(self);
+                max_retries = MIN(max, ZEND_LONG_MAX - 2) + 2;
+            }
+            if (popped) {
                 zval_ptr_dtor(&conn);
                 retries++;
                 continue;

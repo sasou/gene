@@ -394,25 +394,15 @@ static void gene_log_write_message(zend_long level, const char *msg, zval *conte
 		if (rctx && rctx->cold && Z_TYPE(rctx->cold->user_bag) == IS_ARRAY) {
 			rid = zend_hash_str_find(Z_ARRVAL(rctx->cold->user_bag), ZEND_STRL("request_id"));
 		}
-		if (rid) {
-			array_init(&merged);
+		if (rid && !(context && Z_TYPE_P(context) == IS_ARRAY &&
+				zend_hash_str_exists(Z_ARRVAL_P(context), ZEND_STRL("request_id")))) {
 			if (context && Z_TYPE_P(context) == IS_ARRAY) {
-				zend_string *mk;
-				zend_ulong mi;
-				zval *mv;
-				ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(context), mi, mk, mv) {
-					Z_TRY_ADDREF_P(mv);
-					if (mk) {
-						zend_hash_update(Z_ARRVAL(merged), mk, mv);
-					} else {
-						zend_hash_index_update(Z_ARRVAL(merged), mi, mv);
-					}
-				} ZEND_HASH_FOREACH_END();
+				ZVAL_ARR(&merged, zend_array_dup(Z_ARRVAL_P(context)));
+			} else {
+				array_init(&merged);
 			}
-			if (!zend_hash_str_exists(Z_ARRVAL(merged), ZEND_STRL("request_id"))) {
-				Z_TRY_ADDREF_P(rid);
-				zend_hash_str_add(Z_ARRVAL(merged), ZEND_STRL("request_id"), rid);
-			}
+			Z_TRY_ADDREF_P(rid);
+			zend_hash_str_add(Z_ARRVAL(merged), ZEND_STRL("request_id"), rid);
 			ctx_use = &merged;
 		}
 

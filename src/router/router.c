@@ -262,7 +262,7 @@
   */
  char *get_path_router_init(zval *conf, char *path, size_t path_len) {
 	 zval *prefix = NULL, *langs = NULL;
-	 char *seg = NULL, *ptr = NULL, *result = NULL, *search = NULL, *work = NULL;
+	 char *seg = NULL, *ptr = NULL, *result = NULL, *search = NULL;
 	 size_t seg_len = 0;
 	 if (path_len == 0) {
 		 return path;
@@ -283,12 +283,12 @@
 	 }
 	 langs = zend_symtable_str_find(Z_ARRVAL_P(conf), ZEND_STRL("langs"));
 	 if (langs && Z_TYPE_P(langs) == IS_STRING) {
-		 work = str_init(result ? result : path);
-		 seg = php_strtok_r(work, "/", &ptr);
-		 if (seg && (seg_len = strlen(seg)) > 0) {
-			 if (ptr == NULL) {
-				 ptr = "";
-			 }
+		 seg = result ? result : path;
+		 while (*seg == '/') seg++;
+		 seg_len = strcspn(seg, "/");
+		 if (seg_len && seg_len + 2 <= Z_STRLEN_P(langs)) {
+			 ptr = seg + seg_len;
+			 if (*ptr) ptr++;
 			 {
 				 char lang_buf[128];
 				 char *lang_p = (seg_len + 3 <= sizeof(lang_buf)) ? lang_buf : emalloc(seg_len + 3);
@@ -307,16 +307,17 @@
 				 }
 				 GENE_CTX_COLD(ctx)->lang = estrndup(seg, seg_len);
 				 GENE_CTX_COLD(ctx)->lang_len = seg_len;
+				 /* ptr may point into the prefix-stripped result. */
+				 ptr = estrdup(ptr);
 				 if (result) {
 					 efree(result);
 				 }
-				 result = estrdup(ptr);
+				 result = ptr;
 				 if (result[0] != '\0') {
 					 trim(result, '/');
 				 }
 			 }
 		 }
-		 efree(work);
 	 }
  
 	 return result ? result : path;

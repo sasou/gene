@@ -2119,7 +2119,8 @@ PHP_METHOD(gene_memory, mget) {
 		return;
 	}
 	safe = zend_read_property(gene_memory_ce, gene_strip_obj(getThis()), GENE_MEMORY_SAFE, strlen(GENE_MEMORY_SAFE), 1, NULL);
-	array_init(return_value);
+	/* Bound speculative capacity for repeated keys and invalid entries. */
+	array_init_size(return_value, MIN(zend_hash_num_elements(Z_ARRVAL_P(keys)), 1024));
 	ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(keys), num_idx, orig_key, entry) {
 		char *router_e;
 		size_t router_e_len;

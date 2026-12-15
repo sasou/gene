@@ -346,7 +346,7 @@ void gene_build_url(zval *return_value, const char *path_str, size_t path_len, c
 	/* If no explicit lang provided, use current request lang */
 	if (!lang) {
 		ctx = gene_request_ctx();
-		if (ctx && GENE_CTX_COLD(ctx)->lang && GENE_CTX_COLD(ctx)->lang[0] != '\0') {
+		if (ctx && ctx->cold && ctx->cold->lang && ctx->cold->lang[0] != '\0') {
 			lang = GENE_CTX_COLD(ctx)->lang;
 			lang_len = GENE_CTX_COLD(ctx)->lang_len;
 		} else {
@@ -421,7 +421,7 @@ void gene_get_path(zval *return_value, zend_bool without_lang) {
 	path = ctx->path;
 	path_len = ctx->path_len;
 
-	if (without_lang && GENE_CTX_COLD(ctx)->lang && GENE_CTX_COLD(ctx)->lang[0] != '\0') {
+	if (without_lang && ctx->cold && ctx->cold->lang && ctx->cold->lang[0] != '\0') {
 		lang = GENE_CTX_COLD(ctx)->lang;
 		lang_len = GENE_CTX_COLD(ctx)->lang_len;
 		/* Check if path starts with "/lang/" */
@@ -2007,6 +2007,5 @@ zend_module_entry gene_module_entry = {
  * vim600: noet sw=4 ts=4 fdm=marker
  * vim<600: noet sw=4 ts=4
  */
-
 
 

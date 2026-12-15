@@ -406,8 +406,8 @@ int gene_ini_router() {
 						temp = zend_hash_str_find(Z_ARRVAL_P(attr_server), ZEND_STRL("request_uri"));
 					}
 					if (temp && Z_TYPE_P(temp) == IS_STRING) {
-						ctx->path = emalloc(Z_STRLEN_P(temp) + 1);
-						ctx->path_len = leftByChar(ctx->path, Z_STRVAL_P(temp), '?');
+						ctx->path_len = strcspn(Z_STRVAL_P(temp), "?");
+						ctx->path = estrndup(Z_STRVAL_P(temp), ctx->path_len);
 					}
 				}
 				temp = NULL;
@@ -425,8 +425,8 @@ int gene_ini_router() {
 				if (!ctx->path
 					&& (temp = zend_hash_str_find(HASH_OF(server), ZEND_STRL("REQUEST_URI"))) != NULL
 					&& Z_TYPE_P(temp) == IS_STRING) {
-					ctx->path = emalloc(Z_STRLEN_P(temp) + 1);
-					ctx->path_len = leftByChar(ctx->path, Z_STRVAL_P(temp), '?');
+					ctx->path_len = strcspn(Z_STRVAL_P(temp), "?");
+					ctx->path = estrndup(Z_STRVAL_P(temp), ctx->path_len);
 				}
 			}
 			server = NULL;
@@ -2687,5 +2687,4 @@ GENE_MINIT_FUNCTION(application) {
  * vim600: noet sw=4 ts=4 fdm=marker
  * vim<600: noet sw=4 ts=4
  */
-
 

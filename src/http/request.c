@@ -71,7 +71,7 @@ static void gene_request_set_server_val(zval *server) {
 	 * getVal(TRACK_VARS_SERVER) lookup which can occasionally miss in
 	 * high-concurrency Swoole scenarios.
 	 * [GENE_PERF:2026-04-20] Fused copy+lowercase via single-pass loop for
-	 * method, and capture leftByChar's return for path_len (avoids later strlen). */
+	 * method. Only retain the path prefix of the URI. */
 	if (GENE_G(runtime_type) >= 2) {
 		gene_request_context *ctx = gene_request_ctx();
 		zval *rm = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("REQUEST_METHOD"));
@@ -100,12 +100,11 @@ static void gene_request_set_server_val(zval *server) {
 			ru = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("request_uri"));
 		}
 		if (ru && Z_TYPE_P(ru) == IS_STRING) {
-			char *pdst = emalloc(Z_STRLEN_P(ru) + 1);
 			if (ctx->path) {
 				efree(ctx->path);
 			}
-			ctx->path = pdst;
-			ctx->path_len = leftByChar(ctx->path, Z_STRVAL_P(ru), '?');
+			ctx->path_len = strcspn(Z_STRVAL_P(ru), "?");
+			ctx->path = estrndup(Z_STRVAL_P(ru), ctx->path_len);
 		}
 	}
 }
@@ -116,7 +115,7 @@ static void gene_request_set_header_val(zval *header) {
 }
 
 void gene_request_input_invalidate(gene_request_context *ctx) {
-	if (!ctx) return;
+	if (!ctx || !ctx->cold) return;
 	if (Z_TYPE(GENE_CTX_COLD(ctx)->request_json) != IS_UNDEF) {
 		zval_ptr_dtor(&GENE_CTX_COLD(ctx)->request_json);
 		ZVAL_UNDEF(&GENE_CTX_COLD(ctx)->request_json);
@@ -281,7 +280,7 @@ int gene_request_restore_ctx(gene_request_context *ctx) {
 	int found = 0;
 	size_t i;
 
-	if (!ctx || Z_TYPE(GENE_CTX_COLD(ctx)->request_stack) != IS_ARRAY) {
+	if (!ctx || !ctx->cold || Z_TYPE(ctx->cold->request_stack) != IS_ARRAY) {
 		return 0;
 	}
 	if (zend_hash_num_elements(Z_ARRVAL(GENE_CTX_COLD(ctx)->request_stack)) <= 0) {
@@ -304,6 +303,8 @@ int gene_request_restore_ctx(gene_request_context *ctx) {
 	for (i = 0; i < sizeof(gene_request_stack_idxs) / sizeof(gene_request_stack_idxs[0]); i++) {
 		gene_request_restore_index(Z_ARRVAL(ctx->request_attr), Z_ARRVAL_P(last), gene_request_stack_idxs[i]);
 	}
+	/* The cached CGI view may still contain headers from the inner scope. */
+	zend_hash_index_del(Z_ARRVAL(ctx->request_attr), GENE_REQUEST_ATTR_SERVER_VIEW);
 	gene_request_input_invalidate(ctx);
 	zend_hash_index_del(Z_ARRVAL(GENE_CTX_COLD(ctx)->request_stack), last_idx);
 	if (zend_hash_num_elements(Z_ARRVAL(GENE_CTX_COLD(ctx)->request_stack)) == 0) {

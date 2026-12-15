@@ -33,8 +33,7 @@
 
 zend_class_entry *gene_di_ce;
 
-zval *gene_di_regs() {
-	gene_request_context *ctx = gene_request_ctx();
+static zend_always_inline zval *gene_di_regs_ctx(gene_request_context *ctx) {
 	/* [GENE_PERF:2026-04-19] Hot path: di_regs is IS_ARRAY after the first
 	 * DI access per request. Hint the compiler to keep the init branch cold. */
 	if (UNEXPECTED(Z_TYPE(ctx->di_regs) == IS_UNDEF || Z_TYPE(ctx->di_regs) == IS_NULL)) {
@@ -49,6 +48,10 @@ zval *gene_di_regs() {
 		array_init_size(&ctx->di_regs, 16);
 	}
 	return &ctx->di_regs;
+}
+
+zval *gene_di_regs() {
+	return gene_di_regs_ctx(gene_request_ctx());
 }
 
 #define GENE_DI_STACK_PARAM_CAP 8
@@ -133,8 +136,7 @@ static zval *gene_di_aliases(void) {
  * Returns a BORROWED pointer �� valid only until the next write to the alias
  * table; callers that run user code (constructors) before using the result
  * must zend_string_copy() it (see gene_di_get / gene_di::instance). */
-static zend_string *gene_di_resolve_alias(zend_string *name) {
-	gene_request_context *ctx = gene_request_ctx();
+static zend_string *gene_di_resolve_alias(gene_request_context *ctx, zend_string *name) {
 	int hops = 0;
 	if (!ctx || !ctx->cold || Z_TYPE(ctx->cold->di_alias) != IS_ARRAY) {
 		return name;
@@ -159,20 +161,19 @@ zval *gene_di_get(zend_string *name) {
 	 * [GENE_FIX:2026-08-07-5 N6] Take an owned copy: a constructor invoked
 	 * below may call Di::alias() and rehash/replace the alias table, which
 	 * would dangle a borrowed pointer. */
-	zend_string *resolved_name = gene_di_resolve_alias(name);
+	gene_request_context *rctx = gene_request_ctx();
+	zend_string *resolved_name = gene_di_resolve_alias(rctx, name);
+	entrys = gene_di_regs_ctx(rctx);
+	if ((pzval = zend_hash_find(Z_ARRVAL_P(entrys), resolved_name)) != NULL) {
+		return pzval;
+	}
 	/* [V3-4.1] di_alias moved into the lazily-allocated cold block; probe
 	 * without materializing it. */
-	gene_request_context *rctx = gene_request_ctx();
 	zend_bool resolved_name_owned = rctx && rctx->cold && Z_TYPE(rctx->cold->di_alias) == IS_ARRAY;
 	if (resolved_name_owned) {
 		resolved_name = zend_string_copy(resolved_name);
 	}
 	name = resolved_name;
-	entrys = gene_di_regs();
-	if ((pzval = zend_hash_find(Z_ARRVAL_P(entrys), name)) != NULL) {
-		if (resolved_name_owned) zend_string_release(resolved_name);
-		return pzval;
-	}
 
 	const char *cache_key;
 	size_t cache_key_len;
@@ -499,7 +500,7 @@ PHP_METHOD(gene_di, has) {
 	entrys = gene_di_regs();
 	/* [GENE_FEATURE:2026-08-07 Di::alias] has() mirrors get() so an alias
 	 * reports the same existence as its target name. */
-	name = gene_di_resolve_alias(name);
+	name = gene_di_resolve_alias(gene_request_ctx(), name);
 	if (zend_hash_exists(Z_ARRVAL_P(entrys), name) == 1) {
 		RETURN_TRUE;
 	}
@@ -563,7 +564,7 @@ PHP_METHOD(gene_di, instance) {
 	 * too. [GENE_FIX:2026-08-07-5 N6] Owned copy: the constructor below may
 	 * call Di::alias() and rehash the alias table, dangling a borrowed
 	 * pointer before the RETURN_ZVAL. */
-	zend_string *resolved_name = zend_string_copy(gene_di_resolve_alias(class_name));
+	zend_string *resolved_name = zend_string_copy(gene_di_resolve_alias(gene_request_ctx(), class_name));
 	class_name = resolved_name;
 
 	if (gene_factory_load_class(ZSTR_VAL(class_name), ZSTR_LEN(class_name), &obj)) {

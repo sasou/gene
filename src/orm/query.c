@@ -135,6 +135,11 @@ static void gene_orm_query_push(zval *self, zval *op)
 	zval copy;
 
 	if (ops && Z_TYPE_P(ops) == IS_ARRAY) {
+		/* Append in place only for an unshared builder; clones retain COW. */
+		if (GC_REFCOUNT(Z_ARR_P(ops)) == 1 && !(GC_FLAGS(Z_ARR_P(ops)) & IS_ARRAY_IMMUTABLE)) {
+			add_next_index_zval(ops, op);
+			return;
+		}
 		ZVAL_COPY(&copy, ops);
 		SEPARATE_ARRAY(&copy);
 	} else {
