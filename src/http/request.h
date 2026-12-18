@@ -19,17 +19,10 @@
 extern zend_class_entry *gene_request_ce;
 #define GENE_REQUEST_STACK_MAX 8
 #define GENE_INVOKE_DEPTH_MAX 8
-#define GENE_REQUEST_ATTR_HEADER 7
-#define GENE_REQUEST_ATTR_RAW 8
-/* [GENE_FEATURE:2026-11-04] Lazily materialized FPM-shaped server view for
- * whole-bag server() reads on injected (init/initSwoole) requests: CGI keys
- * uppercased + headers folded to HTTP_* / CONTENT_* names. The raw injected
- * bag at TRACK_VARS_SERVER stays untouched for by-name lookups. */
-#define GENE_REQUEST_ATTR_SERVER_VIEW 9
 
 zval * request_query(zend_ulong type, char * name, size_t len);
 void gene_merge_query_into_get(const char *qs, size_t qs_len);
-void setVal(zend_ulong type, zval *value);
+void gene_request_attrs_clear(gene_request_context *ctx);
 zval *getVal(zend_ulong type, char *name, size_t len);
 int gene_request_snapshot(zend_long *depth_out);
 int gene_request_snapshot_ctx(gene_request_context *ctx, zend_long *depth_out);

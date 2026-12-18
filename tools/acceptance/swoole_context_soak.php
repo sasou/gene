@@ -25,8 +25,22 @@ Swoole\Coroutine\run(static function () use ($count, $concurrency, $omitRate, &$
             go(static function () use ($id, $omitRate, &$isolationFailures, $wg): void {
                 try {
                     Gene\Context::set('soak_id', $id);
+                    $token = (string) $id;
+                    Gene\Request::init(['id' => $id], [], [], ['request_uri' => '/soak'],
+                        null, [], null, ['x-soak' => $token], $token);
+                    // Keep a snapshot, an inner bag and a cached CGI view live
+                    // across a real coroutine switch and subsequent pool reuse.
+                    Gene\Request::snapshot();
+                    Gene\Request::scope(['id' => ~$id], []);
+                    Gene\Request::server();
                     Swoole\Coroutine::sleep(0.001);
-                    if (Gene\Context::get('soak_id') !== $id) {
+                    $isolated = Gene\Context::get('soak_id') === $id
+                        && Gene\Request::request('id') === ~$id
+                        && (Gene\Request::server()['HTTP_X_SOAK'] ?? null) === $token;
+                    if (!Gene\Request::restore() || !$isolated
+                        || Gene\Request::request('id') !== $id
+                        || Gene\Request::header('x-soak') !== $token
+                        || Gene\Request::rawContent() !== $token) {
                         $isolationFailures++;
                     }
                     if (($id % 10000) >= (int) ($omitRate * 10000)) {

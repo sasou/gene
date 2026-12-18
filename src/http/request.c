@@ -40,31 +40,46 @@ zend_class_entry * gene_request_ce;
 
 static zval *gene_request_materialize_request(zval *attr);
 
-static zval *gene_request_attr(void) {
-	gene_request_context *ctx = gene_request_ctx();
-	if (UNEXPECTED(Z_TYPE(ctx->request_attr) == IS_UNDEF || Z_TYPE(ctx->request_attr) == IS_NULL)) {
-		/* [GENE_FIX:2026-04-27] IS_NULL is non-refcounted; the previous
-		 * zval_ptr_dtor on it was a no-op and immediately overwritten by
-		 * array_init_size below. Removed the dead branch. */
-		/* [GENE_PERF:2026-04-24 v5.5.8] request_attr stores at most 8 track
-		 * vars (POST/GET/COOKIE/SERVER/ENV/FILES/REQUEST/HEADER, indices 0-7).
-		 * Pre-size the HashTable to 8 so the first burst of getVal()/setVal()
-		 * calls don't trigger rehashes (prior default init grew 0��8��... on
-		 * first insert). One-time cost: a handful of extra bucket slots. */
-		array_init_size(&ctx->request_attr, 9);
-	}
-	return &ctx->request_attr;
+static zend_always_inline zval *gene_attr_find(zval *attr, zend_ulong idx) {
+	ZEND_ASSERT(idx < GENE_REQUEST_ATTR_COUNT);
+	return Z_ISUNDEF(attr[idx]) ? NULL : &attr[idx];
 }
 
-/* [GENE_PERF:2026-04-23] In the previous implementation we rebuilt a brand-
- * new HashTable by iterating $server and adding every item refcounted into
- * a fresh array. With the move away from case-normalization that's become
- * a pure shallow clone �� setVal() already bumps the outer array refcount,
- * so we can simply share Swoole's original server HashTable. This removes
- * O(N) hash inserts + array allocation from every Swoole request. Behavior
- * is preserved because no write path mutates the stored array after init(). */
-static void gene_request_set_server_val(zval *server) {
-	setVal(3, server);
+/* Publish the new value before releasing the old one: a userland destructor
+ * may read the same slot. The caller transfers one owned reference. */
+static zend_always_inline zval *gene_attr_move(zval *slot, zval *value) {
+	zval old;
+	ZVAL_COPY_VALUE(&old, slot);
+	ZVAL_COPY_VALUE(slot, value);
+	zval_ptr_dtor(&old);
+	return slot;
+}
+
+static zend_always_inline zval *gene_attr_set(zval *slot, zval *value) {
+	zval copy;
+	ZVAL_COPY(&copy, value);
+	return gene_attr_move(slot, &copy);
+}
+
+static zend_always_inline void gene_attr_unset(zval *slot) {
+	if (!Z_ISUNDEF_P(slot)) {
+		zval old;
+		ZVAL_COPY_VALUE(&old, slot);
+		ZVAL_UNDEF(slot);
+		zval_ptr_dtor(&old);
+	}
+}
+
+void gene_request_attrs_clear(gene_request_context *ctx) {
+	size_t i;
+	for (i = 0; i < GENE_REQUEST_ATTR_COUNT; i++) {
+		gene_attr_unset(&ctx->request_attr[i]);
+	}
+}
+
+/* Share the original server array; the CGI view is a separate lazy slot. */
+static void gene_request_set_server_val(gene_request_context *ctx, zval *server) {
+	gene_attr_set(&ctx->request_attr[TRACK_VARS_SERVER], server);
 
 	/* Populate ctx->method and ctx->path directly from the server array so
 	 * gene_ini_router() finds them preset.  This avoids the indirect
@@ -73,7 +88,6 @@ static void gene_request_set_server_val(zval *server) {
 	 * [GENE_PERF:2026-04-20] Fused copy+lowercase via single-pass loop for
 	 * method. Only retain the path prefix of the URI. */
 	if (GENE_G(runtime_type) >= 2) {
-		gene_request_context *ctx = gene_request_ctx();
 		zval *rm = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("REQUEST_METHOD"));
 		if (!rm) {
 			rm = zend_hash_str_find(Z_ARRVAL_P(server), ZEND_STRL("request_method"));
@@ -107,11 +121,6 @@ static void gene_request_set_server_val(zval *server) {
 			ctx->path = estrndup(Z_STRVAL_P(ru), ctx->path_len);
 		}
 	}
-}
-
-/* [GENE_PERF:2026-04-23] Same shallow-share rationale as set_server_val. */
-static void gene_request_set_header_val(zval *header) {
-	setVal(GENE_REQUEST_ATTR_HEADER, header);
 }
 
 void gene_request_input_invalidate(gene_request_context *ctx) {
@@ -205,33 +214,8 @@ static void gene_request_dup_zval(zval *dst, zval *src) {
 	}
 }
 
-static void gene_request_snap_copy_index(HashTable *attr, HashTable *snap, zend_ulong idx) {
-	zval *src = zend_hash_index_find(attr, idx);
-	zval dst;
-	if (!src) {
-		ZVAL_NULL(&dst);
-		zend_hash_index_update(snap, idx, &dst);
-		return;
-	}
-	gene_request_dup_zval(&dst, src);
-	zend_hash_index_update(snap, idx, &dst);
-}
-
-static void gene_request_restore_index(HashTable *attr, HashTable *snap, zend_ulong idx) {
-	zval *src = zend_hash_index_find(snap, idx);
-	if (!src || Z_TYPE_P(src) == IS_NULL || Z_TYPE_P(src) == IS_UNDEF) {
-		zend_hash_index_del(attr, idx);
-		return;
-	}
-	{
-		zval copy;
-		gene_request_dup_zval(&copy, src);
-		zend_hash_index_update(attr, idx, &copy);
-	}
-}
-
 int gene_request_snapshot_ctx(gene_request_context *ctx, zend_long *depth_out) {
-	zval *attr;
+	zval *attr = ctx->request_attr;
 	zval snap;
 	zend_long n;
 	size_t i;
@@ -247,20 +231,22 @@ int gene_request_snapshot_ctx(gene_request_context *ctx, zend_long *depth_out) {
 		zend_throw_exception_ex(NULL, 0, "Gene\\Request snapshot stack overflow (max %d)", GENE_REQUEST_STACK_MAX);
 		return FAILURE;
 	}
-	if (Z_TYPE(ctx->request_attr) != IS_ARRAY) {
-		array_init_size(&ctx->request_attr, 10);
-	}
-	attr = &ctx->request_attr;
 	/* [GENE_PERF:2026-09-21 V3-2.3] Snapshot index list contains
 	 * TRACK_VARS_REQUEST: materialize the lazy merged bag first so the
 	 * snapshot/restore pair keeps the exact pre-scope bag contents. */
-	if (ctx->request_bags_inited
-			&& !zend_hash_index_exists(Z_ARRVAL_P(attr), TRACK_VARS_REQUEST)) {
+	if (ctx->request_bags_inited && Z_ISUNDEF(attr[TRACK_VARS_REQUEST])) {
 		gene_request_materialize_request(attr);
 	}
-	array_init_size(&snap, 6);
+	/* Store a dense private vector, not a sparse table keyed by bag number. */
+	array_init_size(&snap, sizeof(gene_request_stack_idxs) / sizeof(gene_request_stack_idxs[0]));
 	for (i = 0; i < sizeof(gene_request_stack_idxs) / sizeof(gene_request_stack_idxs[0]); i++) {
-		gene_request_snap_copy_index(Z_ARRVAL_P(attr), Z_ARRVAL(snap), gene_request_stack_idxs[i]);
+		zval copy, *src = gene_attr_find(attr, gene_request_stack_idxs[i]);
+		if (src) {
+			gene_request_dup_zval(&copy, src);
+		} else {
+			ZVAL_NULL(&copy);
+		}
+		add_next_index_zval(&snap, &copy);
 	}
 	add_next_index_zval(&GENE_CTX_COLD(ctx)->request_stack, &snap);
 	if (depth_out) {
@@ -297,14 +283,18 @@ int gene_request_restore_ctx(gene_request_context *ctx) {
 		}
 		return 0;
 	}
-	if (Z_TYPE(ctx->request_attr) != IS_ARRAY) {
-		array_init_size(&ctx->request_attr, 10);
-	}
 	for (i = 0; i < sizeof(gene_request_stack_idxs) / sizeof(gene_request_stack_idxs[0]); i++) {
-		gene_request_restore_index(Z_ARRVAL(ctx->request_attr), Z_ARRVAL_P(last), gene_request_stack_idxs[i]);
+		zval *slot = &ctx->request_attr[gene_request_stack_idxs[i]];
+		zval *src = zend_hash_index_find(Z_ARRVAL_P(last), i);
+		if (!src || Z_TYPE_P(src) == IS_NULL) {
+			gene_attr_unset(slot);
+		} else {
+			/* The snapshot already owns an isolated copy and is popped below. */
+			gene_attr_set(slot, src);
+		}
 	}
 	/* The cached CGI view may still contain headers from the inner scope. */
-	zend_hash_index_del(Z_ARRVAL(ctx->request_attr), GENE_REQUEST_ATTR_SERVER_VIEW);
+	gene_attr_unset(&ctx->request_attr[GENE_REQUEST_ATTR_SERVER_VIEW]);
 	gene_request_input_invalidate(ctx);
 	zend_hash_index_del(Z_ARRVAL(GENE_CTX_COLD(ctx)->request_stack), last_idx);
 	if (zend_hash_num_elements(Z_ARRVAL(GENE_CTX_COLD(ctx)->request_stack)) == 0) {
@@ -331,11 +321,10 @@ void gene_request_stack_drain(gene_request_context *ctx) {
 	ZVAL_UNDEF(&GENE_CTX_COLD(ctx)->request_stack);
 }
 
-static void gene_request_set_dup(zend_ulong type, zval *value) {
+static void gene_request_set_dup(zval *slot, zval *value) {
 	zval copy;
 	gene_request_dup_zval(&copy, value);
-	setVal(type, &copy);
-	zval_ptr_dtor(&copy);
+	gene_attr_move(slot, &copy);
 }
 
 /* [GENE_PERF:2026-09-21 V3-2.3] Materialize the merged $_REQUEST bag (GET
@@ -344,8 +333,8 @@ static void gene_request_set_dup(zend_ulong type, zval *value) {
  * gene-managed; returns the stored zval or NULL. */
 static zval *gene_request_materialize_request(zval *attr) {
 	zval merged;
-	zval *get = zend_hash_index_find(Z_ARRVAL_P(attr), TRACK_VARS_GET);
-	zval *post = zend_hash_index_find(Z_ARRVAL_P(attr), TRACK_VARS_POST);
+	zval *get = gene_attr_find(attr, TRACK_VARS_GET);
+	zval *post = gene_attr_find(attr, TRACK_VARS_POST);
 	zend_long get_count = (get && Z_TYPE_P(get) == IS_ARRAY) ? zend_hash_num_elements(Z_ARRVAL_P(get)) : 0;
 	zend_long post_count = (post && Z_TYPE_P(post) == IS_ARRAY) ? zend_hash_num_elements(Z_ARRVAL_P(post)) : 0;
 
@@ -356,31 +345,31 @@ static zval *gene_request_materialize_request(zval *attr) {
 	if (post && Z_TYPE_P(post) == IS_ARRAY) {
 		zend_hash_copy(Z_ARRVAL(merged), Z_ARRVAL_P(post), (copy_ctor_func_t) zval_add_ref);
 	}
-	/* zend_hash_index_update takes ownership of merged �� no dtor here. */
-	return zend_hash_index_update(Z_ARRVAL_P(attr), TRACK_VARS_REQUEST, &merged);
+	return gene_attr_move(&attr[TRACK_VARS_REQUEST], &merged);
 }
 
-static void gene_request_bags_commit(zval *request) {
-	gene_request_context *ctx = gene_request_ctx();
+static void gene_request_bags_commit(gene_request_context *ctx, zval *request) {
+	zval *slot = &ctx->request_attr[TRACK_VARS_REQUEST];
 	if (request && Z_TYPE_P(request) == IS_ARRAY) {
-		gene_request_set_dup(TRACK_VARS_REQUEST, request);
-	} else if (Z_TYPE(ctx->request_attr) == IS_ARRAY) {
-		zend_hash_index_del(Z_ARRVAL(ctx->request_attr), TRACK_VARS_REQUEST);
+		gene_request_set_dup(slot, request);
+	} else {
+		gene_attr_unset(slot);
 	}
 	ctx->request_bags_inited = 1;
 }
 
 void gene_request_scope(zval *get, zval *post, zval *files, zval *request) {
+	gene_request_context *ctx = gene_request_ctx();
 	if (get && Z_TYPE_P(get) == IS_ARRAY) {
-		gene_request_set_dup(TRACK_VARS_GET, get);
+		gene_request_set_dup(&ctx->request_attr[TRACK_VARS_GET], get);
 	}
 	if (post && Z_TYPE_P(post) == IS_ARRAY) {
-		gene_request_set_dup(TRACK_VARS_POST, post);
+		gene_request_set_dup(&ctx->request_attr[TRACK_VARS_POST], post);
 	}
 	if (files && Z_TYPE_P(files) == IS_ARRAY) {
-		gene_request_set_dup(TRACK_VARS_FILES, files);
+		gene_request_set_dup(&ctx->request_attr[TRACK_VARS_FILES], files);
 	}
-	gene_request_bags_commit(request);
+	gene_request_bags_commit(ctx, request);
 }
 
 zval * request_query(zend_ulong type, char * name, size_t len) {
@@ -490,15 +479,6 @@ void gene_merge_query_into_get(const char *qs, size_t qs_len)
 }
 /* }}} */
 
-void setVal(zend_ulong type, zval *value) {
-	zval *attr = gene_request_attr();
-
-	if (Z_TYPE_P(attr) ==  IS_ARRAY) {
-		Z_TRY_ADDREF_P(value);
-		zend_hash_index_update(Z_ARRVAL_P(attr), type, value);
-	}
-}
-
 /* [GENE_FIX:2026-11-02] FPM header bag: the HEADER carrier (index 7) is only
  * populated by Request::init()/initSwoole(); under php-cgi/FPM no caller ever
  * fills it, so Request::header() silently returned NULL for every header
@@ -512,7 +492,7 @@ static zval *gene_request_materialize_headers(zval *attr) {
 	/* Prefer an injected server bag (Request::init/initSwoole set it via
 	 * set_server_val); only fall back to the real $_SERVER when absent —
 	 * under FPM the two are the same array. */
-	zval *server = zend_hash_index_find(Z_ARRVAL_P(attr), TRACK_VARS_SERVER);
+	zval *server = gene_attr_find(attr, TRACK_VARS_SERVER);
 	if (!server || Z_TYPE_P(server) != IS_ARRAY) {
 		server = request_query(TRACK_VARS_SERVER, NULL, 0);
 	}
@@ -549,8 +529,7 @@ static zval *gene_request_materialize_headers(zval *attr) {
 			zend_hash_str_update(Z_ARRVAL(headers), lower, nl, entry);
 		} ZEND_HASH_FOREACH_END();
 	}
-	/* zend_hash_index_update takes ownership of headers — no dtor here. */
-	return zend_hash_index_update(Z_ARRVAL_P(attr), GENE_REQUEST_ATTR_HEADER, &headers);
+	return gene_attr_move(&attr[GENE_REQUEST_ATTR_HEADER], &headers);
 }
 
 /* [GENE_FEATURE:2026-11-04] FPM-style server name → header-bag name:
@@ -619,7 +598,7 @@ static zval *gene_request_materialize_server_view(zval *attr, zval *server) {
 			}
 		} ZEND_HASH_FOREACH_END();
 	}
-	hdrs = zend_hash_index_find(Z_ARRVAL_P(attr), GENE_REQUEST_ATTR_HEADER);
+	hdrs = gene_attr_find(attr, GENE_REQUEST_ATTR_HEADER);
 	if (!hdrs || Z_TYPE_P(hdrs) != IS_ARRAY) {
 		hdrs = gene_request_materialize_headers(attr);
 	}
@@ -658,19 +637,18 @@ static zval *gene_request_materialize_server_view(zval *attr, zval *server) {
 			zend_hash_str_update(Z_ARRVAL(view), hn, nl, entry);
 		} ZEND_HASH_FOREACH_END();
 	}
-	/* zend_hash_index_update takes ownership of view — no dtor here. */
-	return zend_hash_index_update(Z_ARRVAL_P(attr), GENE_REQUEST_ATTR_SERVER_VIEW, &view);
+	return gene_attr_move(&attr[GENE_REQUEST_ATTR_SERVER_VIEW], &view);
 }
 
 /* By-name header lookup with no header bag: probe the server bag directly
  * ("x-foo" → "HTTP_X_FOO") instead of materializing the whole bag. */
-static zval *gene_request_header_probe_server(zval *attr, const char *name, size_t len) {
+static zval *gene_request_header_probe_server(gene_request_context *ctx, const char *name, size_t len) {
 	char sname[256];
 	const char *prefix = "HTTP_";
 	size_t plen = 5, i;
 	zval *server, *result;
 
-	server = zend_hash_index_find(Z_ARRVAL_P(attr), TRACK_VARS_SERVER);
+	server = gene_attr_find(ctx->request_attr, TRACK_VARS_SERVER);
 	if (!server || Z_TYPE_P(server) != IS_ARRAY) {
 		server = request_query(TRACK_VARS_SERVER, NULL, 0);
 	}
@@ -690,7 +668,7 @@ static zval *gene_request_header_probe_server(zval *attr, const char *name, size
 		sname[plen + i] = (c == '-') ? '_' : ((c >= 'a' && c <= 'z') ? (char) (c & 0xdf) : (char) c);
 	}
 	result = zend_hash_str_find(Z_ARRVAL_P(server), sname, plen + len);
-	if (result || !gene_request_ctx()->request_bags_inited) {
+	if (result || !ctx->request_bags_inited) {
 		return result;
 	}
 	/* Injected Swoole-shaped server bags carry lowercase keys. */
@@ -702,32 +680,29 @@ static zval *gene_request_header_probe_server(zval *attr, const char *name, size
 }
 
 zval *getVal(zend_ulong type, char *name, size_t len) {
-	zval *attr = gene_request_attr();
+	gene_request_context *ctx = gene_request_ctx();
+	zval *attr = ctx->request_attr;
 	zval *val = NULL;
 
-	if (EXPECTED(Z_TYPE_P(attr) == IS_ARRAY)) {
-		val = zend_hash_index_find(Z_ARRVAL_P(attr), type);
+	if (EXPECTED(type < GENE_REQUEST_ATTR_COUNT)) {
+		val = gene_attr_find(attr, type);
 		if (UNEXPECTED(val == NULL)) {
 			/* [GENE_PERF:2026-09-21 V3-2.3] The merged $_REQUEST bag is built
 			 * lazily here instead of eagerly in init_bags()/scope(); the
 			 * request_bags_inited flag keeps an FPM request that never ran
 			 * init() on the real $_REQUEST superglobal path below. */
-			if (type == TRACK_VARS_REQUEST && gene_request_ctx()->request_bags_inited) {
+			if (type == TRACK_VARS_REQUEST && ctx->request_bags_inited) {
 				val = gene_request_materialize_request(attr);
 			} else if (type == GENE_REQUEST_ATTR_HEADER) {
 				if (name != NULL && len > 0) {
-					return gene_request_header_probe_server(attr, name, len);
+					return gene_request_header_probe_server(ctx, name, len);
 				}
 				val = gene_request_materialize_headers(attr);
 			} else {
-				/* [GENE_PERF:2026-04-24 v5.5.8] Slow path (first touch of this
-				 * track-var per request). Use the zend_hash_index_update return
-				 * value directly instead of re-querying, shaving one hash probe
-				 * off every initial GET/POST/... access. */
+				/* Snapshot the SAPI carrier on first touch. */
 				zval *source = request_query(type, NULL, 0);
 				if (source) {
-					Z_TRY_ADDREF_P(source);
-					val = zend_hash_index_update(Z_ARRVAL_P(attr), type, source);
+					val = gene_attr_set(&attr[type], source);
 				}
 			}
 		}
@@ -736,9 +711,8 @@ zval *getVal(zend_ulong type, char *name, size_t len) {
 			 * request returns the cached FPM-shaped view instead of the raw
 			 * Swoole-shaped bag; skipped for real FPM requests (bags never
 			 * inited → $_SERVER passes through untouched). */
-			if (type == TRACK_VARS_SERVER
-					&& gene_request_ctx()->request_bags_inited) {
-				zval *view = zend_hash_index_find(Z_ARRVAL_P(attr), GENE_REQUEST_ATTR_SERVER_VIEW);
+			if (type == TRACK_VARS_SERVER && ctx->request_bags_inited) {
+				zval *view = gene_attr_find(attr, GENE_REQUEST_ATTR_SERVER_VIEW);
 				return view ? view : gene_request_materialize_server_view(attr, val);
 			}
 			return val;
@@ -767,7 +741,7 @@ zval *getVal(zend_ulong type, char *name, size_t len) {
 				lower_name[len] = '\0';
 				result = zend_hash_str_find(Z_ARRVAL_P(val), lower_name, len);
 				if (result || type == GENE_REQUEST_ATTR_HEADER
-						|| !gene_request_ctx()->request_bags_inited) {
+						|| !ctx->request_bags_inited) {
 					return result;
 				}
 				/* [GENE_FEATURE:2026-11-04] SERVER by-name miss on an injected
@@ -779,13 +753,6 @@ zval *getVal(zend_ulong type, char *name, size_t len) {
 			return NULL;
 		}
 		return NULL;
-	}
-	/* Injected bags with no usable server array at all still honour the
-	 * HTTP_* / CONTENT_* → header fallthrough (e.g. init() without a server
-	 * arg on a SAPI lacking $_SERVER). */
-	if (type == TRACK_VARS_SERVER && name != NULL && len > 0
-			&& gene_request_ctx()->request_bags_inited) {
-		return gene_request_server_header_fallback(name, len);
 	}
 	return NULL;
 }
@@ -1079,48 +1046,40 @@ PHP_METHOD(gene_request, params) {
  * init() semantics: absent args leave that bag untouched; initSwoole()
  * passes explicit empty arrays to honour its "missing property �� []" rule. */
 static void gene_request_init_bags(zval *get, zval *post, zval *cookie, zval *server, zval *env, zval *files, zval *request, zval *header, zval *raw_content) {
-	{
-		gene_request_context *ctx = gene_request_ctx();
-		gene_request_input_invalidate(ctx);
-		if (Z_TYPE(ctx->request_attr) == IS_ARRAY) {
-			zend_hash_index_del(Z_ARRVAL(ctx->request_attr), GENE_REQUEST_ATTR_RAW);
-			/* The lazily materialized header bag is a snapshot of the OLD
-			 * server bag — drop it on every init so a re-init without an
-			 * explicit header arg rematerializes from the new server bag
-			 * (stale headers leaked across init() calls otherwise). */
-			zend_hash_index_del(Z_ARRVAL(ctx->request_attr), GENE_REQUEST_ATTR_HEADER);
-			/* The FPM-shaped server view derives from (server, header) —
-			 * drop it alongside so whole-bag reads rebuild from new bags. */
-			zend_hash_index_del(Z_ARRVAL(ctx->request_attr), GENE_REQUEST_ATTR_SERVER_VIEW);
-		}
-	}
+	gene_request_context *ctx = gene_request_ctx();
+	zval *attr = ctx->request_attr;
+	gene_request_input_invalidate(ctx);
+	/* Both header and CGI snapshots may derive from the previous server. */
+	gene_attr_unset(&attr[GENE_REQUEST_ATTR_RAW]);
+	gene_attr_unset(&attr[GENE_REQUEST_ATTR_HEADER]);
+	gene_attr_unset(&attr[GENE_REQUEST_ATTR_SERVER_VIEW]);
 	if (raw_content && Z_TYPE_P(raw_content) == IS_STRING) {
-		setVal(8, raw_content);
+		gene_attr_set(&attr[GENE_REQUEST_ATTR_RAW], raw_content);
 	}
 	if (post && Z_TYPE_P(post) == IS_ARRAY) {
-		setVal(0, post);
+		gene_attr_set(&attr[TRACK_VARS_POST], post);
 	}
 	if (get && Z_TYPE_P(get) == IS_ARRAY) {
-		setVal(1, get);
+		gene_attr_set(&attr[TRACK_VARS_GET], get);
 	}
 	if (cookie && Z_TYPE_P(cookie) == IS_ARRAY) {
-		setVal(2, cookie);
+		gene_attr_set(&attr[TRACK_VARS_COOKIE], cookie);
 	}
 	if (server && Z_TYPE_P(server) == IS_ARRAY) {
-		gene_request_set_server_val(server);
+		gene_request_set_server_val(ctx, server);
 	}
 	if (env && Z_TYPE_P(env) == IS_ARRAY) {
-		setVal(4, env);
+		gene_attr_set(&attr[TRACK_VARS_ENV], env);
 	}
 	if (files && Z_TYPE_P(files) == IS_ARRAY) {
-		setVal(5, files);
+		gene_attr_set(&attr[TRACK_VARS_FILES], files);
 	}
 	/* [GENE_PERF:2026-09-21 V3-2.3] $_REQUEST is no longer merged eagerly: most
 	 * requests never read it, so the two zend_hash_copy runs were pure cost.
 	 * getVal(TRACK_VARS_REQUEST) materializes it on first miss. */
-	gene_request_bags_commit(request);
+	gene_request_bags_commit(ctx, request);
 	if (header && Z_TYPE_P(header) == IS_ARRAY) {
-		gene_request_set_header_val(header);
+		gene_attr_set(&attr[GENE_REQUEST_ATTR_HEADER], header);
 	}
 }
 
@@ -1139,7 +1098,7 @@ PHP_METHOD(gene_request, init) {
 
 /* [GENE_FEATURE:2026-09-12] Silent property read for the duck-typed Swoole
  * request object. Returns the array zval or NULL when the property is
- * absent, UNDEF/NULL, a non-array value, or an IS_REFERENCE wrapper. A
+ * absent, UNDEF/NULL or a non-array value after dereferencing. A
  * throwing __get leaves EG(exception) pending for the caller to bail on. */
 static zval *gene_request_swoole_prop(zval *obj, const char *name, size_t name_len, zval *rv) {
 	zval *prop = zend_read_property(Z_OBJCE_P(obj), Z_OBJ_P(obj), name, name_len, 1, rv);
@@ -1164,7 +1123,7 @@ static zval *gene_request_swoole_prop(zval *obj, const char *name, size_t name_l
  * has run, so a failure never leaves a half-adapted request. Returns
  * FAILURE with a pending exception, SUCCESS otherwise. */
 int gene_request_init_swoole(zval *request_obj) {
-	zval rv[6], vals[6], raw_ret;
+	zval rv, vals[6], raw_ret;
 	zval *prop;
 	zend_function *raw_fn;
 	int i;
@@ -1172,7 +1131,8 @@ int gene_request_init_swoole(zval *request_obj) {
 	static const uint8_t prop_lens[] = { 3, 4, 6, 6, 5, 6 };
 
 	for (i = 0; i < 6; i++) {
-		prop = gene_request_swoole_prop(request_obj, prop_names[i], prop_lens[i], &rv[i]);
+		ZVAL_UNDEF(&rv);
+		prop = gene_request_swoole_prop(request_obj, prop_names[i], prop_lens[i], &rv);
 		if (prop) {
 			/* Materialize into a request-owned zval: rawContent() may legally
 			 * mutate the object and invalidate property-slot pointers. */
@@ -1183,12 +1143,15 @@ int gene_request_init_swoole(zval *request_obj) {
 			 * userland write, so behavior is identical to array_init. */
 			ZVAL_EMPTY_ARRAY(&vals[i]);
 		}
-	}
-	if (UNEXPECTED(EG(exception))) {
-		for (i = 0; i < 6; i++) {
-			zval_ptr_dtor(&vals[i]);
+		/* Magic __get may return an owned temporary instead of a property
+		 * slot. vals[i] now owns its own reference, even for wrapped arrays. */
+		zval_ptr_dtor(&rv);
+		if (UNEXPECTED(EG(exception))) {
+			do {
+				zval_ptr_dtor(&vals[i]);
+			} while (i-- > 0);
+			return FAILURE;
 		}
-		return FAILURE;
 	}
 	/* Explicit lookup instead of zend_call_method: a missing method there is
 	 * an uncatchable E_ERROR that would kill the worker mid-request. */
@@ -1284,7 +1247,7 @@ PHP_METHOD(gene_request, _set) {
 
 	for (i = 0; i < 8; i++) {
 		if (strcmp(valType[i], name) == 0) {
-			setVal(i, value);
+			gene_attr_set(&gene_request_ctx()->request_attr[i], value);
 			break;
 		}
 	}
@@ -1319,7 +1282,7 @@ void gene_request_raw_value(zval *return_value) {
 		return;
 	}
 	ZVAL_STR(return_value, contents);
-	setVal(GENE_REQUEST_ATTR_RAW, return_value);
+	gene_attr_set(&gene_request_ctx()->request_attr[GENE_REQUEST_ATTR_RAW], return_value);
 }
 
 static int gene_request_json_value(gene_request_context *ctx, zval *return_value) {
@@ -1475,10 +1438,7 @@ GENE_REQUEST_INPUT_METHOD(gene_request)
  */
 PHP_METHOD(gene_request, clear) {
 	gene_request_context *ctx = gene_request_ctx();
-	if (Z_TYPE(ctx->request_attr) != IS_UNDEF) {
-		zval_ptr_dtor(&ctx->request_attr);
-	}
-	ZVAL_UNDEF(&ctx->request_attr);
+	gene_request_attrs_clear(ctx);
 	gene_request_input_invalidate(ctx);
 	RETURN_TRUE;
 }
@@ -1506,7 +1466,7 @@ PHP_METHOD(gene_request, scope) {
 /* }}} */
 
 static zend_string *gene_request_find_auth_header(void) {
-	zval *hdrs, *auth, *attr;
+	zval *hdrs, *auth;
 	zend_string *key;
 
 	auth = getVal(GENE_REQUEST_ATTR_HEADER, ZEND_STRL("authorization"));
@@ -1514,9 +1474,7 @@ static zend_string *gene_request_find_auth_header(void) {
 		return Z_STR_P(auth);
 	}
 	/* Mixed-case keys only exist in a caller-supplied bag; never materialize. */
-	attr = gene_request_attr();
-	hdrs = Z_TYPE_P(attr) == IS_ARRAY
-		? zend_hash_index_find(Z_ARRVAL_P(attr), GENE_REQUEST_ATTR_HEADER) : NULL;
+	hdrs = gene_attr_find(gene_request_ctx()->request_attr, GENE_REQUEST_ATTR_HEADER);
 	if (hdrs && Z_TYPE_P(hdrs) == IS_ARRAY) {
 		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(hdrs), key, auth) {
 			if (key && ZSTR_LEN(key) == sizeof("Authorization") - 1

@@ -34,6 +34,19 @@ Swoole profile 会执行 `gene.swoole_getcid_capi` 与
   `php -d gene.runtime_type=2 -d gene.cache_fill_wait_ms=0 tools/acceptance/swoole_v3_singleflight.php`，再以 `=2000` 运行一次。
 - 两者已被 `config/*.example.json` 的 `functional_commands` / `swoole_verify_script` 引用，随 `run_acceptance.php` 一起执行；`linux_swoole_verify.sh` 的 `swoole-matrix` 阶段也直接驱动后者。
 
+## 请求内存与隔离
+
+同一 PHP、相同 INI 下分别加载基线和新扩展，每次使用新 CLI 进程，关闭 `gene.ctx_pool_prewarm`。例如：
+
+```bash
+php -n -d extension="$GENE_SO" -d gene.runtime_type=1 tools/acceptance/request_hotpath.php 150000
+php -n -d extension="$GENE_SO" -d gene.runtime_type=2 tools/acceptance/request_hotpath.php 150000
+```
+
+`median_ns` 是预热后 7 轮读取与 `cleanup()` 的单次耗时中位数。模式 1 读取 CLI 超全局；模式 2 还包含 `initSwoole()` 请求替身注入，未启动真实协程。`first_read_zend_bytes` 是首次读取前后的 `memory_get_usage()` 差值，模式 2 包含首次常驻上下文分配，模式 1 不含模块全局区。仅在同一模式内对比，不能推算 HTTP 吞吐或进程 RSS。
+
+请求槽位内联后，每个空闲池条目比之前多 9 个 zval，活跃请求省去外层哈希表。Linux 验收仍需跑 `linux_swoole_verify.sh`：`context-manual` / `context-auto` 在协程切换前保留内层请求、快照和 CGI 视图，唤醒后校验请求体、请求头和内外层参数隔离；吞吐、p99 和 RSS 以真实 HTTP 入口压测为准。
+
 ## ORM（Gene\Orm）
 
 `test/OrmTest.php` 已纳入 `TestRunner.php`（functional 默认命令会跑到）。

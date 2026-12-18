@@ -467,53 +467,11 @@ void gene_get_router_uri(zval *return_value) {
 	efree(path);
 }
 
-/* {{{ gene_request_context_init
- * [GENE_MEM:2026-04-24] path_params is now an inline zval �� only the backing
- * HashTable is heap-allocated via array_init. This removes one emalloc +
- * one efree from every request's allocator traffic (FPM + Swoole).
- * [GENE_PERF:2026-04-24 v5.5.8] path_params pre-sized to 8 (typical routes
- * have 1-3 bound parameters, worst-case dozens for API-heavy apps). The
- * default-initialized HashTable starts at size 0 and grows 0��8��16��... on
- * each insert; pre-sizing to 8 skips the first grow during setMca(). */
+/* {{{ gene_request_context_init */
 void gene_request_context_init(gene_request_context *ctx) {
 	if (!ctx) return;
 	memset(ctx, 0, sizeof(gene_request_context));
-	array_init_size(&ctx->path_params, 8);
-	ZVAL_UNDEF(&ctx->request_attr);
-	ZVAL_UNDEF(&ctx->di_regs);
-	ZVAL_UNDEF(&ctx->response_obj);
-	ctx->request_bags_inited = 0;
-	/* [GENE_PERF:2026-09-21 V3-4.1] cold block stays NULL here; it is
-	 * materialized lazily by GENE_CTX_COLD() on first cold-field access and
-	 * its zvals come up IS_UNDEF thanks to ecalloc. */
-}
-/* }}} */
-
-/* {{{ gene_request_context_reset_path_params
- * [GENE_MEM:2026-04-24] With path_params inlined, reset is always an in-place
- * HashTable clean �� no emalloc branch, no pointer indirection. */
-static zend_always_inline void gene_request_context_reset_path_params(gene_request_context *ctx) {
-	zval *pp;
-	if (UNEXPECTED(!ctx)) return;
-	pp = &ctx->path_params;
-	if (EXPECTED(Z_TYPE_P(pp) == IS_ARRAY)) {
-		/* Fast path: live array �� just clear entries. If the backing
-		 * HashTable has grown huge (e.g. a prior request stuffed 10k+
-		 * params into it), drop it entirely so the next array_init
-		 * starts at the minimum bucket footprint. Keeps Swoole worker
-		 * RSS bounded across pathological requests. */
-		if (UNEXPECTED(Z_ARRVAL_P(pp)->nTableSize > 128)) {
-			zval_ptr_dtor(pp);
-			array_init_size(pp, 8);
-			return;
-		}
-		zend_hash_clean(Z_ARRVAL_P(pp));
-		return;
-	}
-	if (Z_TYPE_P(pp) != IS_UNDEF) {
-		zval_ptr_dtor(pp);
-	}
-	array_init_size(pp, 8);
+	ZVAL_EMPTY_ARRAY(&ctx->path_params);
 }
 /* }}} */
 
@@ -527,8 +485,7 @@ static zend_always_inline void gene_request_context_reset_path_params(gene_reque
  * request ballooned the table (>128 buckets) we drop it back to IS_UNDEF so
  * the next lazy init starts at the minimum footprint �� keeping Swoole worker
  * RSS bounded exactly as the prior destroy-on-reset did. Unlike path_params,
- * these arrays are re-initialized on demand by their accessor (e.g.
- * gene_request_attr()), so we leave them UNDEF rather than eagerly re-init. */
+ * these arrays are re-initialized on demand by their accessor. */
 static zend_always_inline void gene_ctx_reuse_lazy_array(zval *zv) {
 	if (EXPECTED(Z_TYPE_P(zv) == IS_ARRAY)) {
 		if (UNEXPECTED(Z_ARRVAL_P(zv)->nTableSize > 128)) {
@@ -596,7 +553,7 @@ static void gene_di_regs_tx_hygiene(zval *di_regs) {
 
 /* {{{ gene_request_context_free_fields - shared cleanup for reset/destroy
  * preserve_for_reuse: 1 on reset() (request boundary for a recycled ctx) ��
- * path_params and request_attr are recycled in place rather than freed; 0 on
+ * small private path_params and user_bag arrays can be reused; 0 on
  * destroy() (pool release / worker exit) �� everything is fully freed.
  *
  * [GENE_MEM:2026-06-19 M5] Note on the char* fields (method/path/module/...):
@@ -662,23 +619,7 @@ static void gene_request_context_free_fields(gene_request_context *ctx, int pres
 			ZVAL_UNDEF(&ctx->path_params);
 		}
 	}
-	/* [GENE_MEM:2026-06-19 M5] request_attr is set on virtually every request
-	 * (any getVal/setVal of GET/POST/COOKIE/... routes through it), so on reset
-	 * we recycle it in place instead of free+re-init �� saving one alloc/free
-	 * pair per request on the hot path. The "drop if >128 buckets" guard inside
-	 * gene_ctx_reuse_lazy_array() preserves the old RSS bound for pathological
-	 * requests. On destroy (preserve_for_reuse==0) it is fully freed below.
-	 * [GENE_MEM:2026-04-24 v5.5.8] The remaining request-scope arrays are fully
-	 * destroyed (not just emptied) so backing storage that ballooned on a single
-	 * pathological request (huge DI graph, view with thousands of vars) is
-	 * returned to ZMM instead of lingering in the struct pool for the worker
-	 * lifetime. They are re-array_init'd on first use next request. */
-	if (preserve_for_reuse) {
-		gene_ctx_reuse_lazy_array(&ctx->request_attr);
-	} else if (Z_TYPE(ctx->request_attr) != IS_UNDEF) {
-		zval_ptr_dtor(&ctx->request_attr);
-		ZVAL_UNDEF(&ctx->request_attr);
-	}
+	gene_request_attrs_clear(ctx);
 	/* [GENE_FIX:2026-08-18 4.3'] Roll back orphaned transactions BEFORE the
 	 * DI registry (and its Db handles) is destroyed. */
 	gene_di_regs_tx_hygiene(&ctx->di_regs);
@@ -805,9 +746,8 @@ void gene_request_context_destroy(gene_request_context *ctx) {
  *   - Acquire: 1 load + 1 branch + 1 store (no syscall, no emalloc).
  *   - Release: 1 load + 1 compare + 2 stores (no efree).
  *
- * Worst-case bound: ctx_pool_max (default 256) * sizeof(gene_request_context)
- * �� 256 * ~320B �� 80KB per worker �� negligible vs. a typical Swoole worker's
- * RSS. Pool overflow falls back to efree so memory never leaks. */
+ * Bound: ctx_pool_max (default 256) * sizeof(gene_request_context).
+ * Pool overflow falls back to efree. */
 static zend_always_inline void **gene_ctx_pool_next_slot(gene_request_context *ctx) {
 	/* Reuse path_params.value.ptr as the free-list link. Safe because a
 	 * released context has path_params.u1.v.type == IS_UNDEF (ptr slot is
@@ -824,14 +764,8 @@ gene_request_context *gene_request_context_pool_acquire(void) {
 		if (GENE_G(ctx_pool_size) > 0) {
 			GENE_G(ctx_pool_size)--;
 		}
-		/* [GENE_PERF:2026-04-24 v5.5.8] path_params' value.ptr slot was
-		 * used as the free-list link while on the pool. array_init_size
-		 * below completely overwrites the zval (sets type=IS_ARRAY and
-		 * stores the HashTable pointer), so the prior "*slot = NULL"
-		 * scrub is redundant �� removed to shave one store per acquire.
-		 * All remaining fields are guaranteed NULL/UNDEF/zero by the
-		 * caller-invoked destroy() that precedes every pool release. */
-		array_init_size(&ctx->path_params, 8);
+		/* Overwrite the free-list link without allocating a HashTable. */
+		ZVAL_EMPTY_ARRAY(&ctx->path_params);
 		/* The ZVAL_UNDEF assignments below are identity ops for a
 		 * freshly-destroyed ctx �� type is already 0 (IS_UNDEF) thanks
 		 * to gene_request_context_destroy() setting each to UNDEF.
@@ -840,7 +774,6 @@ gene_request_context *gene_request_context_pool_acquire(void) {
 		 * them only in debug builds as executable documentation of
 		 * the pool invariant. [GENE_PERF:2026-05-04 #17] */
 #ifndef NDEBUG
-		ZVAL_UNDEF(&ctx->request_attr);
 		ZVAL_UNDEF(&ctx->di_regs);
 		ZVAL_UNDEF(&ctx->response_obj);
 		if (ctx->cold) {
@@ -864,7 +797,7 @@ gene_request_context *gene_request_context_pool_acquire(void) {
 		return ctx;
 	}
 	GENE_G(ctx_pool_miss)++;
-	ctx = ecalloc(1, sizeof(gene_request_context));
+	ctx = emalloc(sizeof(gene_request_context));
 	gene_request_context_init(ctx);
 	return ctx;
 }
@@ -902,7 +835,7 @@ void gene_request_context_pool_drain(void) {
  * [GENE_PERF:2026-04-24 #2] Populate the context pool up to count entries
  * (bounded by ctx_pool_max). Contexts are built in the "already-destroyed"
  * steady state �� all zvals UNDEF, all string pointers NULL �� so the next
- * acquire skips zero-init and only pays for path_params' array_init.
+ * acquire skips zero-init and restores the shared empty path_params.
  *
  * Idempotent: safe to call repeatedly; only tops up the delta.
  * Swoole workflow:

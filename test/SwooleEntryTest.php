@@ -338,6 +338,45 @@ class SwooleEntryTest
         echo "\n";
     }
 
+    public function testTemporaryBags()
+    {
+        $req = new class {
+            public $weak;
+            public $fail = false;
+            public function __get($name)
+            {
+                if ($name === 'get') {
+                    $item = new \stdClass();
+                    $this->weak = \WeakReference::create($item);
+                    return ['item' => $item];
+                }
+                if ($this->fail && $name === 'post') {
+                    throw new \RuntimeException('property failed');
+                }
+                return [];
+            }
+            public function rawContent() { return ''; }
+        };
+        Request::initSwoole($req);
+        $owned = $req->weak->get() !== null && Request::get('item') === $req->weak->get();
+        Application::cleanup();
+        $released = $req->weak->get() === null;
+        Request::init(['outer' => true], []);
+        $req->fail = true;
+        $threw = false;
+        try {
+            Request::initSwoole($req);
+        } catch (\RuntimeException $e) {
+            $threw = $e->getMessage() === 'property failed';
+        }
+        if ($owned && $released && $threw && $req->weak->get() === null && Request::get('outer') === true) {
+            echo "✓ temporary __get bags released on cleanup and exception; outer request intact\n";
+        } else {
+            echo "✗ temporary bag ownership or failed initSwoole isolation\n";
+        }
+        Application::cleanup();
+    }
+
     public function testInitSwooleReinit()
     {
         echo "Testing initSwoole re-init invalidation:\n";
@@ -739,6 +778,7 @@ class SwooleEntryTest
     {
         $this->testInitSwooleBags();
         $this->testInitSwooleMissing();
+        $this->testTemporaryBags();
         $this->testInitSwooleReinit();
         /* bootstrap 的 load() 受 workerReady 冻结约束 —— 必须先于
          * testHandleSwoole（其中会调 workerReady()）执行。 */

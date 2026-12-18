@@ -159,8 +159,7 @@ static inline uint64_t gene_hrtime(void) {
  /* [GENE_PERF:2026-09-21 V3-4.1] Cold fields split out of the request context.
  * A typical request touches only method/path/mca/path_params/request_attr/
  * di_regs/response_obj; the fields below sit in a lazily ecalloc'd cold block
- * so the ~560B hot struct shrinks to ~230B and pooled ctx entries / the 1024
- * coroutine ctx array stop paying the cold footprint.
+ * so pooled and active contexts do not pay the cold footprint.
  * The 4 per-driver db_*_history zvals merge into one `db_history` array
  * (driver name => row list) — history() returns the same per-driver array. */
 typedef struct _gene_ctx_cold {
@@ -224,6 +223,12 @@ typedef struct {
 	uint8_t       prefix;   /* matched bits, 0..128 */
 } gene_cidr_t;
 
+/* TRACK_VARS_POST .. TRACK_VARS_REQUEST occupy indices 0..6. */
+#define GENE_REQUEST_ATTR_HEADER 7
+#define GENE_REQUEST_ATTR_RAW 8
+#define GENE_REQUEST_ATTR_SERVER_VIEW 9
+#define GENE_REQUEST_ATTR_COUNT (GENE_REQUEST_ATTR_SERVER_VIEW + 1)
+
 typedef struct _gene_request_context {
 	 char *method;
 	 char *path;
@@ -254,14 +259,8 @@ typedef struct _gene_request_context {
 	  * sites compare against mca_buf[slot]. Router::match() probes save and
 	  * restore both the pointers and the buffer contents. */
 	 char mca_buf[3][32];
-	 /* [GENE_MEM:2026-04-24] path_params is now an inline zval (was a heap
-	  * pointer). Previously every request burned 1x emalloc(sizeof(zval)) +
-	  * 1x efree plus pointer chasing to reach the HashTable. The outer zval
-	  * now lives with the context struct; only the backing HashTable is
-	  * heap-allocated (via array_init). Consumers must use &ctx->path_params
-	  * everywhere a zval* is needed. */
+	 /* Shared immutable [] until the first captured path parameter. */
 	 zval path_params;
-	 zval request_attr;
 	 zval di_regs;
 	 zval response_obj;
 	 /* [GENE_FEATURE:2026-08-07 Response::getStatusCode] Last status code set
@@ -283,7 +282,26 @@ typedef struct _gene_request_context {
 	  * NULL on a fresh/pooled context; GENE_CTX_COLD() materializes it.
 	  * reset() clears the field values but keeps the block; destroy() frees. */
 	 gene_ctx_cold *cold;
+	 /* Fixed, private slots. IS_UNDEF means absent; explicit NULL is a value.
+	  * No outer HashTable or bucket relocation during lazy materialization. */
+	 zval request_attr[GENE_REQUEST_ATTR_COUNT];
  } gene_request_context;
+
+/* params() and action arguments may still be held by userland. Never clean
+ * a shared array in place, including Zend's immutable empty array. */
+static zend_always_inline void gene_request_context_reset_path_params(gene_request_context *ctx) {
+	zval *params = &ctx->path_params;
+	if (Z_TYPE_P(params) == IS_ARRAY) {
+		zend_array *ht = Z_ARR_P(params);
+		if (ht == &zend_empty_array) return;
+		if (GC_REFCOUNT(ht) == 1 && ht->nTableSize <= 128) {
+			zend_hash_clean(ht);
+			return;
+		}
+	}
+	zval_ptr_dtor(params);
+	ZVAL_EMPTY_ARRAY(params);
+}
 
 /* Materialize (once) and return the cold block of a request context. */
 static zend_always_inline gene_ctx_cold *gene_ctx_cold_get(gene_request_context *ctx) {

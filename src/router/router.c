@@ -181,37 +181,14 @@
 	 } else {
 		 params = &ctx->path_params;
 		 if (Z_TYPE_P(params) == IS_ARRAY) {
+			 /* The first capture separates Zend's immutable [] or a
+			  * previously exported params() snapshot. */
+			 SEPARATE_ARRAY(params);
 			 ZVAL_STRINGL(&sval, val, val_len);
 			 zend_symtable_update(Z_ARRVAL_P(params), key, &sval);
 		 }
 	 }
 	 return 1;
- }
- /* }}} */
- 
- /** {{{ void gene_router_reset_path_params()
-  * [GENE_MEM:2026-04-24] path_params is inlined in gene_request_context; the
-  * outer zval is always present, only its array backing store is heap-backed.
-  * Fast path is a pure HashTable clean �� no emalloc branch. If a prior request
-  * ballooned the table, drop+re-init to keep worker RSS bounded.
-  */
- static zend_always_inline void gene_router_reset_path_params() {
-	 gene_request_context *ctx = gene_request_ctx();
-	 zval *params = &ctx->path_params;
-
-	 if (EXPECTED(Z_TYPE_P(params) == IS_ARRAY)) {
-		 if (UNEXPECTED(Z_ARRVAL_P(params)->nTableSize > 128)) {
-			 zval_ptr_dtor(params);
-			 array_init(params);
-			 return;
-		 }
-		 zend_hash_clean(Z_ARRVAL_P(params));
-		 return;
-	 }
-	 if (Z_TYPE_P(params) != IS_UNDEF) {
-		 zval_ptr_dtor(params);
-	 }
-	 array_init(params);
  }
  /* }}} */
  
@@ -2424,7 +2401,7 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 		 return;
 	 }
 
-	 gene_router_reset_path_params();
+	 gene_request_context_reset_path_params(gene_request_ctx());
 
 	 /* [GENE_PERF:2026-04-19 #2] Build the router cache key ONCE with the safe
 	  * prefix, then for each of the 3 consecutive lookups (tree/event/conf) just
@@ -2677,7 +2654,7 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 		 }
 	 }
 
-	 gene_router_reset_path_params();
+	 gene_request_context_reset_path_params(ctx);
 
 	 /* Build the safe-prefixed tree/conf keys (":rt" / ":cf", both 3 bytes). */
 	 prefix_len = safe_len;
@@ -2730,10 +2707,7 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 	 efree(path);
 
 	 if (!lead || Z_TYPE_P(lead) != IS_ARRAY) {
-		 /* No match �� nothing was captured; restore the request context untouched.
-		  * [GENE_FIX:2026-08-09 H2] Must still free the array that
-		  * gene_router_reset_path_params() allocated above �� the miss branch used
-		  * to skip the dtor and leak one zend_array (56 B) per call. */
+		 /* A partial match may have captured parameters before the miss. */
 		 RETVAL_FALSE;
 		 goto restore;
 	 }

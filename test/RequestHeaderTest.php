@@ -32,6 +32,15 @@ function check($name, $cond) {
     }
 }
 
+// Check the real SAPI carrier before injecting anything. On Windows,
+// escapeshellarg() replaces quotes in a child php -r snippet with spaces.
+if (isset($_SERVER['HTTP_X_CLI_TEST'])) {
+    check("real \$_SERVER path (HTTP_X_CLI_TEST env)",
+        Request::header('x-cli-test') === $_SERVER['HTTP_X_CLI_TEST']);
+} else {
+    echo "- SKIP real-\$_SERVER check (set env HTTP_X_CLI_TEST to enable)\n";
+}
+
 // Injected server bag (init without header arg) -> header() materializes from
 // it on first access. This is the same lazy path FPM takes against $_SERVER.
 $req = new Request();
@@ -80,26 +89,28 @@ $req->init(null, null, null, null, null, null, null, ['x-init-hdr' => 'initv']);
 check("init() header bag is authoritative", Request::header('x-init-hdr') === 'initv');
 check("init() bag replaces materialized bag", Request::header('x-regression-hdr') === null);
 
-// Optional real-$_SERVER coverage: launch the file with env var
-// HTTP_X_CLI_TEST=<v> (CLI $_SERVER contains env vars at SAPI init) to verify
-// the materialize path against the true superglobal, as under FPM.
-if (isset($_SERVER['HTTP_X_CLI_TEST'])) {
-    // Fresh request context not available in-process; assert via a child run.
-    $bin = PHP_BINARY;
-    $args = getenv('GENE_TEST_PHP_ARGS') ?: '';
-    $script = 'var_dump((new Gene\\Request())->header("x-cli-test"));';
-    $out = shell_exec("$bin $args -r " . escapeshellarg($script));
-    check("real \$_SERVER path (HTTP_X_CLI_TEST env)", strpos((string) $out, $_SERVER['HTTP_X_CLI_TEST']) !== false);
-} else {
-    echo "- SKIP real-\$_SERVER check (set env HTTP_X_CLI_TEST to enable)\n";
-}
-
 $req->init(null, null, null, [], null, null, null, ['x-scope' => 'outer']);
 Request::snapshot();
 $req->init(null, null, null, [], null, null, null, ['x-scope' => 'inner']);
 check('inner server view', (Request::server()['HTTP_X_SCOPE'] ?? null) === 'inner');
 check('restore request snapshot', Request::restore());
 check('server view follows restored headers', (Request::server()['HTTP_X_SCOPE'] ?? null) === 'outer');
+
+Request::init(['id' => 'g'], ['id' => 'p'], ['c' => 1], ['request_uri' => '/'],
+    ['env' => 'kept'], ['file' => 'original'], null, ['x-scope' => 'top'], '{"n":1}');
+Request::snapshot();
+Request::scope(['id' => 'middle'], [], [], ['id' => 'explicit']);
+Request::snapshot();
+Request::clear();
+Request::init(['id' => 'deep'], [], null, null, null, [], null, ['x-scope' => 'deep'], '{"n":2}');
+check('nested request has independent JSON and CGI view',
+    Request::json() === ['n' => 2] && Request::server()['HTTP_X_SCOPE'] === 'deep');
+check('restore explicit merged bag after clear',
+    Request::restore() && Request::get('id') === 'middle' && Request::request('id') === 'explicit');
+check('restore outer merged bag, files, headers and JSON',
+    Request::restore() && Request::get('id') === 'g' && Request::request('id') === 'p'
+    && Request::files('file') === 'original' && Request::server()['HTTP_X_SCOPE'] === 'top'
+    && Request::json() === ['n' => 1] && !Request::restore());
 
 echo "\n=== " . ($fail ? "$fail FAIL" : "all PASS") . " ===\n";
 exit($fail ? 1 : 0);

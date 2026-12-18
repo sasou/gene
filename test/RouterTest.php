@@ -520,6 +520,32 @@ class RouterTest
         echo "\n";
     }
     
+    public function testPathParamsSnapshots()
+    {
+        $router = new Router('path-params-snapshots');
+        $router->clear()
+            ->get('/static', 'RouterGroupController@run')
+            ->get('/items/:id', 'RouterGroupController@run');
+        $router->run('GET', '/static');
+        $empty = $router->params();
+        $router->run('GET', '/items/17');
+        $first = $router->params();
+        $probe = $router->match('GET', '/items/23');
+        $live = $router->params('id');
+        $router->run('GET', '/static');
+        $after = $router->params();
+        $router->run('GET', '/items/42');
+        $last = $router->params();
+        \Gene\Application::cleanup();
+        if ($empty === [] && $after === [] && $first === ['id' => '17']
+            && $live === '17' && ($probe['params'] ?? null) === ['id' => '23']
+            && $last === ['id' => '42'] && $router->params() === []) {
+            echo "✓ path params snapshots survive match, redispatch and cleanup\n";
+        } else {
+            echo "✗ path params changed across dispatch boundaries\n";
+        }
+    }
+
     public function testComposableGroupHooks()
     {
         echo "Testing Composable Group Hooks:\n";
@@ -671,6 +697,7 @@ class RouterTest
         $this->testMiddlewareAndHooks();
         $this->testPerformance();
         $this->testHeadOptionsRoot();
+        $this->testPathParamsSnapshots();
         $this->testComposableGroupHooks();
         $this->testGroupStackSibling();
         $this->testRequestIdPolicy();
