@@ -2115,10 +2115,23 @@ PHP_METHOD(gene_memory, mget) {
 	zend_string *orig_key;
 	zend_ulong num_idx;
 	char stack_buf[256];
+	size_t prefix_len;
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "a", &keys) == FAILURE) {
 		return;
 	}
 	safe = zend_read_property(gene_memory_ce, gene_strip_obj(getThis()), GENE_MEMORY_SAFE, strlen(GENE_MEMORY_SAFE), 1, NULL);
+	if (!zend_hash_num_elements(Z_ARRVAL_P(keys))) {
+		ZVAL_EMPTY_ARRAY(return_value);
+		return;
+	}
+	/* Build the namespace once per batch. Oversized keys use a separate
+	 * heap buffer and never overwrite the prepared stack prefix. */
+	prefix_len = safe && Z_TYPE_P(safe) == IS_STRING ? Z_STRLEN_P(safe) : 0;
+	if (prefix_len < sizeof(stack_buf)) {
+		if (prefix_len) memcpy(stack_buf, Z_STRVAL_P(safe), prefix_len);
+		stack_buf[prefix_len] = ':';
+	}
+	prefix_len++;
 	/* Bound speculative capacity for repeated keys and invalid entries. */
 	array_init_size(return_value, MIN(zend_hash_num_elements(Z_ARRVAL_P(keys)), 1024));
 	ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(keys), num_idx, orig_key, entry) {
@@ -2135,7 +2148,13 @@ PHP_METHOD(gene_memory, mget) {
 		} else if (ZSTR_LEN(orig_key) == 0) {
 			continue;
 		}
-		router_e = gene_memory_build_key(safe, orig_key, stack_buf, sizeof(stack_buf), &router_e_len, &router_e_heap);
+		if (prefix_len < sizeof(stack_buf) && ZSTR_LEN(orig_key) < sizeof(stack_buf) - prefix_len) {
+			router_e = stack_buf;
+			router_e_len = prefix_len + ZSTR_LEN(orig_key);
+			memcpy(stack_buf + prefix_len, ZSTR_VAL(orig_key), ZSTR_LEN(orig_key) + 1);
+		} else {
+			router_e = gene_memory_build_key(safe, orig_key, stack_buf, sizeof(stack_buf), &router_e_len, &router_e_heap);
+		}
 		if (gene_business_memory_get_copy(router_e, router_e_len, &item)) {
 			if (router_e_heap) efree(router_e);
 			GENE_G(memory_cache_hit)++;

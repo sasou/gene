@@ -756,7 +756,8 @@ static int gene_orm_query_compile_snapshot(zval *snapshot, zval *db, zend_bool s
 		if (!tag || Z_TYPE_P(tag) != IS_STRING) continue;
 		if (!strcmp(Z_STRVAL_P(tag), "union")) continue;
 		if (outer_stage && (!strcmp(Z_STRVAL_P(tag), "order") || !strcmp(Z_STRVAL_P(tag), "limit") || !strcmp(Z_STRVAL_P(tag), "lock"))) continue;
-		ZVAL_DUP(&copy, op);
+		/* Replay only reads descriptors; the filtered list owns a reference. */
+		ZVAL_COPY(&copy, op);
 		add_next_index_zval(&filtered, &copy);
 	} ZEND_HASH_FOREACH_END();
 	{
@@ -1454,10 +1455,10 @@ PHP_METHOD(gene_orm_query, print)
 		gene_orm_query_finish(self, db);
 		array_init(return_value);
 		zval z_sql;
-		ZVAL_STRING(&z_sql, "");
+		ZVAL_EMPTY_STRING(&z_sql);
 		add_assoc_zval_ex(return_value, ZEND_STRL("sql"), &z_sql);
 		zval z_param;
-		array_init(&z_param);
+		ZVAL_EMPTY_ARRAY(&z_param);
 		add_assoc_zval_ex(return_value, ZEND_STRL("param"), &z_param);
 		return;
 	}
@@ -1483,7 +1484,7 @@ PHP_METHOD(gene_orm_query, all)
 	}
 	if (gene_orm_query_is_empty(self)) {
 		gene_orm_query_finish(self, db);
-		array_init(return_value);
+		ZVAL_EMPTY_ARRAY(return_value);
 		return;
 	}
 	{

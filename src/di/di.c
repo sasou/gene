@@ -482,8 +482,10 @@ PHP_METHOD(gene_di, del) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S", &name) == FAILURE) {
 		RETURN_NULL();
 	}
-	entrys = gene_di_regs();
-	zend_hash_del(Z_ARRVAL_P(entrys), name);
+	entrys = &gene_request_ctx()->di_regs;
+	if (Z_TYPE_P(entrys) == IS_ARRAY) {
+		zend_hash_del(Z_ARRVAL_P(entrys), name);
+	}
 	RETURN_TRUE;
 }
 /* }}} */
@@ -493,18 +495,16 @@ PHP_METHOD(gene_di, del) {
  */
 PHP_METHOD(gene_di, has) {
 	zend_string *name;
-	zval *entrys;
+	gene_request_context *ctx;
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S", &name) == FAILURE) {
 		RETURN_NULL();
 	}
-	entrys = gene_di_regs();
+	ctx = gene_request_ctx();
+	if (Z_TYPE(ctx->di_regs) != IS_ARRAY) RETURN_FALSE;
 	/* [GENE_FEATURE:2026-08-07 Di::alias] has() mirrors get() so an alias
 	 * reports the same existence as its target name. */
-	name = gene_di_resolve_alias(gene_request_ctx(), name);
-	if (zend_hash_exists(Z_ARRVAL_P(entrys), name) == 1) {
-		RETURN_TRUE;
-	}
-	RETURN_FALSE;
+	name = gene_di_resolve_alias(ctx, name);
+	RETURN_BOOL(zend_hash_exists(Z_ARRVAL(ctx->di_regs), name));
 }
 /* }}} */
 

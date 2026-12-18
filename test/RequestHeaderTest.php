@@ -112,5 +112,24 @@ check('restore outer merged bag, files, headers and JSON',
     && Request::files('file') === 'original' && Request::server()['HTTP_X_SCOPE'] === 'top'
     && Request::json() === ['n' => 1] && !Request::restore());
 
+Request::init([], [], [], ['request_uri' => '/'], null, [], null, []);
+$copy = Request::request();
+$copy['local'] = true;
+check('empty request separates on write', Request::request() === [] && $copy === ['local' => true]);
+Request::snapshot();
+Request::scope([], ['id' => 7]);
+check('POST-only scope restores empty request',
+    Request::request() === ['id' => 7] && Request::restore() && Request::request() === []);
+
+foreach ([0, 1, 7, 8, 15, 16, 17, 65] as $count) {
+    $headers = [];
+    $expected = ['REQUEST_URI' => '/'];
+    for ($i = 0; $i < $count; ++$i) {
+        $headers["x-key-$i"] = $expected["HTTP_X_KEY_$i"] = (string) $i;
+    }
+    Request::init([], [], [], ['request_uri' => '/'], null, [], null, $headers);
+    check("CGI view retains $count headers in order", Request::server() === $expected);
+}
+
 echo "\n=== " . ($fail ? "$fail FAIL" : "all PASS") . " ===\n";
 exit($fail ? 1 : 0);

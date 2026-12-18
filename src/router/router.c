@@ -2646,13 +2646,7 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 	 method[method_len] = '\0';
 
 	 /* Pure match: strip the query string but do NOT merge it into $_GET. */
-	 path = str_init(ZSTR_VAL(pathin));
-	 {
-		 char *q = strchr(path, '?');
-		 if (q) {
-			 *q = '\0';
-		 }
-	 }
+	 path = estrndup(ZSTR_VAL(pathin), strcspn(ZSTR_VAL(pathin), "?"));
 
 	 gene_request_context_reset_path_params(ctx);
 

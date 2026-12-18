@@ -51,7 +51,7 @@ static zend_always_inline zval *gene_attr_move(zval *slot, zval *value) {
 	zval old;
 	ZVAL_COPY_VALUE(&old, slot);
 	ZVAL_COPY_VALUE(slot, value);
-	zval_ptr_dtor(&old);
+	if (Z_REFCOUNTED(old)) zval_ptr_dtor(&old);
 	return slot;
 }
 
@@ -66,7 +66,7 @@ static zend_always_inline void gene_attr_unset(zval *slot) {
 		zval old;
 		ZVAL_COPY_VALUE(&old, slot);
 		ZVAL_UNDEF(slot);
-		zval_ptr_dtor(&old);
+		if (Z_REFCOUNTED(old)) zval_ptr_dtor(&old);
 	}
 }
 
@@ -338,11 +338,16 @@ static zval *gene_request_materialize_request(zval *attr) {
 	zend_long get_count = (get && Z_TYPE_P(get) == IS_ARRAY) ? zend_hash_num_elements(Z_ARRVAL_P(get)) : 0;
 	zend_long post_count = (post && Z_TYPE_P(post) == IS_ARRAY) ? zend_hash_num_elements(Z_ARRVAL_P(post)) : 0;
 
+	/* The merged carrier is read-only. Userland writes separate via COW. */
+	if (!get_count && !post_count) {
+		ZVAL_EMPTY_ARRAY(&merged);
+		return gene_attr_move(&attr[TRACK_VARS_REQUEST], &merged);
+	}
 	array_init_size(&merged, get_count + post_count);
-	if (get && Z_TYPE_P(get) == IS_ARRAY) {
+	if (get_count) {
 		zend_hash_copy(Z_ARRVAL(merged), Z_ARRVAL_P(get), (copy_ctor_func_t) zval_add_ref);
 	}
-	if (post && Z_TYPE_P(post) == IS_ARRAY) {
+	if (post_count) {
 		zend_hash_copy(Z_ARRVAL(merged), Z_ARRVAL_P(post), (copy_ctor_func_t) zval_add_ref);
 	}
 	return gene_attr_move(&attr[TRACK_VARS_REQUEST], &merged);
@@ -576,8 +581,15 @@ static zval *gene_request_materialize_server_view(zval *attr, zval *server) {
 	zend_string *key;
 	zend_ulong numkey;
 
+	/* Small injected bags need not cross a capacity boundary for 16
+	 * hypothetical headers. Keep the old bound for large or unknown bags. */
+	uint32_t extra = 16;
+	hdrs = gene_attr_find(attr, GENE_REQUEST_ATTR_HEADER);
+	if (hdrs && Z_TYPE_P(hdrs) == IS_ARRAY) {
+		extra = MIN(extra, zend_hash_num_elements(Z_ARRVAL_P(hdrs)));
+	}
 	array_init_size(&view,
-		(server && Z_TYPE_P(server) == IS_ARRAY ? zend_hash_num_elements(Z_ARRVAL_P(server)) : 0) + 16);
+		(server && Z_TYPE_P(server) == IS_ARRAY ? zend_hash_num_elements(Z_ARRVAL_P(server)) : 0) + extra);
 	if (server && Z_TYPE_P(server) == IS_ARRAY) {
 		ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(server), numkey, key, entry) {
 			Z_TRY_ADDREF_P(entry);
@@ -598,7 +610,6 @@ static zval *gene_request_materialize_server_view(zval *attr, zval *server) {
 			}
 		} ZEND_HASH_FOREACH_END();
 	}
-	hdrs = gene_attr_find(attr, GENE_REQUEST_ATTR_HEADER);
 	if (!hdrs || Z_TYPE_P(hdrs) != IS_ARRAY) {
 		hdrs = gene_request_materialize_headers(attr);
 	}
@@ -1145,7 +1156,7 @@ int gene_request_init_swoole(zval *request_obj) {
 		}
 		/* Magic __get may return an owned temporary instead of a property
 		 * slot. vals[i] now owns its own reference, even for wrapped arrays. */
-		zval_ptr_dtor(&rv);
+		if (UNEXPECTED(Z_REFCOUNTED(rv))) zval_ptr_dtor(&rv);
 		if (UNEXPECTED(EG(exception))) {
 			do {
 				zval_ptr_dtor(&vals[i]);

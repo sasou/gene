@@ -23,6 +23,17 @@ use Gene\Validate;
 echo "=== Performance V3 Regression Test ===\n\n";
 
 $fail = 0;
+check('cold DI miss and delete', !Gene\Di::has('cold') && Gene\Di::del('cold') && !Gene\Di::has('cold'));
+$batch = new Gene\Memory('batch');
+$longKey = str_repeat('k', 300);
+$batch->set('first', 1);
+$batch->set($longKey, 2);
+$batch->set('last', 3);
+check('mixed stack and heap memory keys', $batch->mget([]) === []
+    && $batch->mget(['first', $longKey, 'last', 'missing']) === [
+        'first' => 1, $longKey => 2, 'last' => 3, 'missing' => null]);
+foreach (['first', $longKey, 'last'] as $key) $batch->delete($key);
+
 function check($name, $cond, $detail = '') {
     global $fail;
     if ($cond) {

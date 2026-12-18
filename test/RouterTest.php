@@ -530,7 +530,7 @@ class RouterTest
         $empty = $router->params();
         $router->run('GET', '/items/17');
         $first = $router->params();
-        $probe = $router->match('GET', '/items/23');
+        $probe = $router->match('GET', '/items/23?ignored=' . str_repeat('x', 8192));
         $live = $router->params('id');
         $router->run('GET', '/static');
         $after = $router->params();
