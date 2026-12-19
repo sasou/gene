@@ -488,7 +488,8 @@ void gene_request_context_init(gene_request_context *ctx) {
  * these arrays are re-initialized on demand by their accessor. */
 static zend_always_inline void gene_ctx_reuse_lazy_array(zval *zv) {
 	if (EXPECTED(Z_TYPE_P(zv) == IS_ARRAY)) {
-		if (UNEXPECTED(Z_ARRVAL_P(zv)->nTableSize > 128)) {
+		if (UNEXPECTED(Z_ARRVAL_P(zv)->nTableSize > 128 ||
+				GC_REFCOUNT(Z_ARRVAL_P(zv)) != 1 || (GC_FLAGS(Z_ARRVAL_P(zv)) & IS_ARRAY_IMMUTABLE))) {
 			zval_ptr_dtor(zv);
 			ZVAL_UNDEF(zv);
 			return;
@@ -761,9 +762,8 @@ gene_request_context *gene_request_context_pool_acquire(void) {
 		GENE_G(ctx_pool_hit)++;
 		void **slot = gene_ctx_pool_next_slot(ctx);
 		GENE_G(ctx_pool_head) = *slot;
-		if (GENE_G(ctx_pool_size) > 0) {
-			GENE_G(ctx_pool_size)--;
-		}
+		ZEND_ASSERT(GENE_G(ctx_pool_size) > 0);
+		GENE_G(ctx_pool_size)--;
 		/* Overwrite the free-list link without allocating a HashTable. */
 		ZVAL_EMPTY_ARRAY(&ctx->path_params);
 		/* The ZVAL_UNDEF assignments below are identity ops for a
@@ -786,14 +786,7 @@ gene_request_context *gene_request_context_pool_acquire(void) {
 			ZVAL_UNDEF(&ctx->cold->request_json);
 		}
 #endif
-		/* [V3-4.1] A pooled ctx reaches here post-destroy() with cold==NULL;
-		 * do NOT materialize the block just to zero scalars. If a future path
-		 * ever recycles a ctx carrying cold, reset lazily only then. */
-		if (ctx->cold) {
-			ctx->cold->view_scope_no = 0;
-			ctx->cold->log_level = 0;
-			ctx->cold->log_level_set = 0;
-		}
+		ZEND_ASSERT(ctx->cold == NULL);
 		return ctx;
 	}
 	GENE_G(ctx_pool_miss)++;

@@ -1,5 +1,15 @@
 ﻿# Gene Framework Changelog
 
+## [6.2.12]
+
+### ⚡ 派发与上下文热路径（续 6.2.11）
+
+- **router**：`gene_dispatch_stopped()` 合并 `app_stopped`/`response_ended` 判定，PC 直派与闭包派发路径各检查点共用一次 `gene_request_ctx()`；`fn_cache` 写入改为 `zend_hash_add` + `ZVAL_STR` 共享键，去掉先 find 再 add 的重复探测与闭包多余 `TRY_ADDREF`。
+- **di**：`gene_di_get_ctx()` 内部化，`gene_di_get_class()` 沿同一请求上下文查找，避免类限定回退时二次 `gene_request_ctx()`。
+- **gene（ctx 池）**：惰性数组复用仅在 refcount=1 且非 immutable 时 `zend_hash_clean`，防止 COW/不可变数组误清空；池化 `acquire` 以 `ZEND_ASSERT` 约束 `cold==NULL` 与 `ctx_pool_size`，去掉无效的 cold 标量复位。
+- **memory**：Swoole 空 worker 且无业务 TTL 表项时跳过 `time()` 与整轮 expiry sweep，降低空闲协程上下文的时钟调用。
+- **工具**：`tools/dispatch_bench.php` 单进程派发微基准（DI + 闭包路由）。
+
 ## [6.2.11]
 
 ### ⚡ 并发与内存优化（请求热路径 + 八模块）

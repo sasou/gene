@@ -764,7 +764,13 @@ static zend_always_inline void gene_memory_expiry_tick_nolock(void) {
  * every Memory/Cache request-time write lands there), never the route
  * partition, whose readers are lock-free after the freeze. */
 void gene_memory_expiry_reclaim(void) {
-	zend_long now = (zend_long)time(NULL);
+	zend_long now;
+	/* Frozen routes are never swept by a worker. Skip the clock on empty workers. */
+	if (GENE_G(runtime_type) >= 2 && (!GENE_G(business_cache_expiry) ||
+			!zend_hash_num_elements(GENE_G(business_cache_expiry)))) {
+		return;
+	}
+	now = (zend_long)time(NULL);
 	if (GENE_G(memory_expiry_sweep_last) == now) {
 		return;
 	}

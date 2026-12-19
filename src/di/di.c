@@ -153,7 +153,13 @@ static zend_string *gene_di_resolve_alias(gene_request_context *ctx, zend_string
 }
 
 
+static zval *gene_di_get_ctx(gene_request_context *rctx, zend_string *name);
+
 zval *gene_di_get(zend_string *name) {
+	return gene_di_get_ctx(gene_request_ctx(), name);
+}
+
+static zval *gene_di_get_ctx(gene_request_context *rctx, zend_string *name) {
 	zval  *pzval = NULL,*class = NULL,*params = NULL, *instance = NULL,*cache = NULL, *entrys = NULL;
 
 	/* [GENE_FEATURE:2026-08-07 Di::alias] Resolve aliases before any lookup
@@ -161,7 +167,6 @@ zval *gene_di_get(zend_string *name) {
 	 * [GENE_FIX:2026-08-07-5 N6] Take an owned copy: a constructor invoked
 	 * below may call Di::alias() and rehash/replace the alias table, which
 	 * would dangle a borrowed pointer. */
-	gene_request_context *rctx = gene_request_ctx();
 	zend_string *resolved_name = gene_di_resolve_alias(rctx, name);
 	entrys = gene_di_regs_ctx(rctx);
 	if ((pzval = zend_hash_find(Z_ARRVAL_P(entrys), resolved_name)) != NULL) {
@@ -343,9 +348,9 @@ zval *gene_di_get_class(zend_string *class_name, zend_string *name) {
 
 	/* [V3-4.1] read probe: no cold block means no class-qualified keys. */
 	if (EXPECTED(!ctx || !ctx->cold || ctx->cold->di_class_keys == 0)) {
-		return gene_di_get(name);
+		return gene_di_get_ctx(ctx, name);
 	}
-	entrys = gene_di_regs();
+	entrys = gene_di_regs_ctx(ctx);
 
 	key_len = ZSTR_LEN(class_name) + 1 + ZSTR_LEN(name);
 	key_buf = (key_len < sizeof(stack_buf)) ? stack_buf : emalloc(key_len + 1);
@@ -360,7 +365,7 @@ zval *gene_di_get_class(zend_string *class_name, zend_string *name) {
 	if (ppzval != NULL) {
 		return ppzval;
 	}
-	return gene_di_get(name);
+	return gene_di_get_ctx(ctx, name);
 }
 /* }}} */
 

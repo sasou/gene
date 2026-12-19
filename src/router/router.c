@@ -669,7 +669,7 @@ static int gene_router_exec_error_direct(const char *class_method) {
 static void gene_fn_cache_store(zval *closure, zval *fid_zv) {
 	 char fid[32];
 	 size_t fid_len;
-	 zval *existing;
+	 zend_string *key;
 	 uint32_t handle;
 	 if (!GENE_G(fn_cache)) {
 		 ALLOC_HASHTABLE(GENE_G(fn_cache));
@@ -677,15 +677,19 @@ static void gene_fn_cache_store(zval *closure, zval *fid_zv) {
 	 }
 	 handle = (uint32_t)Z_OBJ_P(closure)->handle;
 	 fid_len = snprintf(fid, sizeof(fid), "fn_%u", handle);
-	 existing = zend_hash_str_find(GENE_G(fn_cache), fid, fid_len);
-	 if (existing == NULL) {
+	 /* Share the ID with the cache key; add performs the duplicate check. */
+	 key = zend_string_init(fid, fid_len, 0);
+	 if (zend_hash_add(GENE_G(fn_cache), key, closure)) {
 		 Z_TRY_ADDREF_P(closure);
-		 zend_hash_str_add_new(GENE_G(fn_cache), fid, fid_len, closure);
 	 }
-	 /* else: same closure already cached; skip refcount churn + replace */
-	 ZVAL_STRINGL(fid_zv, fid, fid_len);
+	 ZVAL_STR(fid_zv, key);
 }
  /* }}} */
+
+static zend_always_inline zend_bool gene_dispatch_stopped(void) {
+	 gene_request_context *ctx = gene_request_ctx();
+	 return ctx && (ctx->app_stopped || ctx->response_ended);
+}
 
  /* {{{ gene_router_exec_closure_hook �� execute closure as hook, returns 1=continue, 0=abort */
  static int gene_router_exec_closure_hook(zval *closure, zval *param, int is_before) {
@@ -1388,11 +1392,11 @@ static void gene_router_eval(const char *prog, size_t len, const char *name) {
 		 }
 		 /* [GENE_FEATURE:2026-08-07] Application::stop(): if a before/hook
 		  * called stop(), skip the controller action and after-hooks. */
-		 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto pc_cleanup;
+		 if (gene_dispatch_stopped()) goto pc_cleanup;
 		 if (pc->src) {
 			 gene_router_dispatch_direct((char *)pc->src, &dispatch_result);
 		 }
-		 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto pc_cleanup;
+		 if (gene_dispatch_stopped()) goto pc_cleanup;
 		 if (pc->is_after && pc->after_src) {
 			 gene_router_exec_hook_direct((char *)pc->after_src, &dispatch_result, 0);
 		 }
@@ -1409,13 +1413,13 @@ static void gene_router_eval(const char *prog, size_t len, const char *name) {
 		 } else if (pc->hook_src) {
 			 if (!gene_router_exec_hook_direct((char *)pc->hook_src, NULL, 1)) goto pc_cleanup;
 		 }
-		 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto pc_cleanup;
+		 if (gene_dispatch_stopped()) goto pc_cleanup;
 		 if (route_cl) {
 			 gene_router_dispatch_closure(route_cl, &dispatch_result);
 		 } else if (pc->src) {
 			 gene_router_dispatch_direct((char *)pc->src, &dispatch_result);
 		 }
-		 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto pc_cleanup;
+		 if (gene_dispatch_stopped()) goto pc_cleanup;
 		 if (pc->is_after) {
 			 if (after_cl) {
 				 gene_router_exec_closure_hook(after_cl, &dispatch_result, 0);
@@ -1555,13 +1559,13 @@ static void gene_router_eval(const char *prog, size_t len, const char *name) {
 		 /* [GENE_FIX:2026-08-07] Application::stop(): check before dispatch too,
 		  * mirroring the PC_DIRECT / closure checkpoints, so a before-hook that
 		  * calls stop() also prevents the controller from running here. */
-		 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto direct_cleanup;
+		 if (gene_dispatch_stopped()) goto direct_cleanup;
 
 		 gene_router_dispatch_direct(Z_STRVAL_P(src), &dispatch_result);
 
 		 /* [GENE_FEATURE:2026-08-07] Application::stop(): skip after-hook if
 		  * the controller action called stop(). */
-		 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto direct_cleanup;
+		 if (gene_dispatch_stopped()) goto direct_cleanup;
 		 if (is_after && after_src) {
 			 gene_router_exec_hook_direct(Z_STRVAL_P(after_src), &dispatch_result, 0);
 		 }
@@ -1658,7 +1662,7 @@ static void gene_router_eval(const char *prog, size_t len, const char *name) {
 
 			 /* [GENE_FEATURE:2026-08-07] Application::stop(): skip action+after
 			  * if a before/named hook called stop(). */
-			 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto closure_cleanup;
+			 if (gene_dispatch_stopped()) goto closure_cleanup;
 
 			 /* Route action */
 			 if (route_cl) {
@@ -1669,7 +1673,7 @@ static void gene_router_eval(const char *prog, size_t len, const char *name) {
 
 			 /* [GENE_FEATURE:2026-08-07] Application::stop(): skip after-hook
 			  * if the controller action called stop(). */
-			 if (gene_app_stopped() || gene_request_ctx()->response_ended) goto closure_cleanup;
+			 if (gene_dispatch_stopped()) goto closure_cleanup;
 
 			 /* After hook */
 			 if (is_after) {
