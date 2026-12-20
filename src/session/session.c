@@ -435,27 +435,17 @@ ZEND_END_ARG_INFO()
 	zval *prefix = zend_read_property(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_PREFIX), 1, NULL);
 	size_t prefix_len = (prefix && Z_TYPE_P(prefix) == IS_STRING) ? Z_STRLEN_P(prefix) : 0;
 	size_t cookie_len = ZSTR_LEN(cookie_id_str);
-	size_t session_len = prefix_len + cookie_len;
-	char session_buf[256];
-	char *session_id = session_buf;
-	int session_heap = 0;
-
-	if (session_len >= sizeof(session_buf)) {
-		session_id = emalloc(session_len + 1);
-		session_heap = 1;
-	}
+	zend_string *session_id = prefix_len
+		? zend_string_safe_alloc(1, prefix_len, cookie_len, 0)
+		: zend_string_copy(cookie_id_str);
 	if (prefix_len > 0) {
-		memcpy(session_id, Z_STRVAL_P(prefix), prefix_len);
+		memcpy(ZSTR_VAL(session_id), Z_STRVAL_P(prefix), prefix_len);
+		memcpy(ZSTR_VAL(session_id) + prefix_len, ZSTR_VAL(cookie_id_str), cookie_len + 1);
 	}
-	memcpy(session_id + prefix_len, ZSTR_VAL(cookie_id_str), cookie_len);
-	session_id[session_len] = '\0';
 
 	zend_update_property_str(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_COOKIE_ID), cookie_id_str);
-	zend_update_property_stringl(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_ID), session_id, session_len);
-
-	if (session_heap) {
-		efree(session_id);
-	}
+	zend_update_property_str(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_ID), session_id);
+	zend_string_release(session_id);
  }
 
  static zend_string *gene_session_sanitize_cookie_id(zend_string *cookie_id_str)

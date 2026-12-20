@@ -674,7 +674,7 @@ PHP_METHOD(gene_db_pgsql, where)
         if (Z_TYPE_P(data) == IS_ARRAY) {
         	makeWhere(self, &where_str, where, data);
         } else {
-            array_init(&params);
+            array_init_size(&params, Z_TYPE_P(where) == IS_ARRAY ? zend_hash_num_elements(Z_ARRVAL_P(where)) : 0);
             makeWhere(self, &where_str, where, &params);
             gene_db_prop_set(gene_strip_obj(self), gene_db_pgsql_prop[GENE_DB_PROP_DATA], &params);
             zval_ptr_dtor(&params);

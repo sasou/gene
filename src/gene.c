@@ -448,6 +448,11 @@ void gene_get_router_uri(zval *return_value) {
 		RETURN_NULL();
 	}
 	path_len = ctx->router_path_len;
+	if (!memchr(ctx->router_path, ':', path_len)) {
+		zend_string *uri = zend_string_init(ctx->router_path, path_len, 0);
+		gene_strtolower(ZSTR_VAL(uri));
+		RETURN_STR(uri);
+	}
 	path = emalloc(path_len + 1);
 	memcpy(path, ctx->router_path, path_len + 1);
 	if (ctx->module != NULL) {

@@ -531,13 +531,19 @@ class RouterTest
         $router->run('GET', '/items/17');
         $first = $router->params();
         $probe = $router->match('GET', '/items/23?ignored=' . str_repeat('x', 8192));
+        $boundaryOk = true;
+        foreach ([255, 256, 257] as $length) {
+            $id = str_repeat('x', $length - strlen('/items/'));
+            $hit = $router->match('GET', '/items/' . $id . '?ignored=1');
+            $boundaryOk = $boundaryOk && ($hit['params']['id'] ?? null) === $id;
+        }
         $live = $router->params('id');
         $router->run('GET', '/static');
         $after = $router->params();
         $router->run('GET', '/items/42');
         $last = $router->params();
         \Gene\Application::cleanup();
-        if ($empty === [] && $after === [] && $first === ['id' => '17']
+        if ($boundaryOk && $empty === [] && $after === [] && $first === ['id' => '17']
             && $live === '17' && ($probe['params'] ?? null) === ['id' => '23']
             && $last === ['id' => '42'] && $router->params() === []) {
             echo "✓ path params snapshots survive match, redispatch and cleanup\n";

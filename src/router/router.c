@@ -2650,7 +2650,15 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 	 method[method_len] = '\0';
 
 	 /* Pure match: strip the query string but do NOT merge it into $_GET. */
-	 path = estrndup(ZSTR_VAL(pathin), strcspn(ZSTR_VAL(pathin), "?"));
+	 char probe_buf[256];
+	 size_t probe_len = strcspn(ZSTR_VAL(pathin), "?");
+	 if (probe_len < sizeof(probe_buf)) {
+		 path = probe_buf;
+		 memcpy(path, ZSTR_VAL(pathin), probe_len);
+		 path[probe_len] = '\0';
+	 } else {
+		 path = estrndup(ZSTR_VAL(pathin), probe_len);
+	 }
 
 	 gene_request_context_reset_path_params(ctx);
 
@@ -2691,7 +2699,7 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 		 replaceAll(path, '.', '/');
 		 if (conf && Z_TYPE_P(conf) == IS_ARRAY) {
 			 path_new = get_path_router_init(conf, path, strlen(path));
-			 if (path_new != path) {
+			 if (path_new != path && path != probe_buf) {
 				 efree(path);
 			 }
 			 path = path_new;
@@ -2702,7 +2710,7 @@ void get_router_content_run(char *methodin, char *pathin, const char *safe_str, 
 	 if (rkey_tree_heap) efree(rkey_tree);
 	 if (rkey_conf_heap) efree(rkey_conf);
 	 if (method_heap) efree(method);
-	 efree(path);
+	 if (path != probe_buf) efree(path);
 
 	 if (!lead || Z_TYPE_P(lead) != IS_ARRAY) {
 		 /* A partial match may have captured parameters before the miss. */

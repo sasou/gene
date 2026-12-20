@@ -1284,10 +1284,10 @@ PHP_METHOD(gene_pool, get)
           * holds Z_TRY_ADDREF'd references so the pool objects survive even
           * if they are removed from the static instances registry mid-flight. */
          uint32_t n = zend_hash_num_elements(Z_ARRVAL_P(instances));
-         zval *snapshot = NULL;
+         zval local_snapshot[8], *snapshot = local_snapshot;
          uint32_t snapshot_n = 0;
          if (n > 0) {
-             snapshot = (zval *)safe_emalloc(n, sizeof(zval), 0);
+             if (n > 8) snapshot = (zval *)safe_emalloc(n, sizeof(zval), 0);
              ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(instances), pool) {
                  if (Z_TYPE_P(pool) == IS_OBJECT) {
                      ZVAL_COPY(&snapshot[snapshot_n], pool);
@@ -1302,7 +1302,7 @@ PHP_METHOD(gene_pool, get)
              zval_ptr_dtor(&close_ret);
              zval_ptr_dtor(&snapshot[k]);
          }
-         if (snapshot) efree(snapshot);
+         if (snapshot != local_snapshot) efree(snapshot);
      }
 
      /* [GENE_PERF:2026-04-26 P4] Clear C-layer cache before dropping the

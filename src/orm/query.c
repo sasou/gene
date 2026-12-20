@@ -361,7 +361,7 @@ static int gene_orm_query_apply(zval *self, zval *db, int mode, zval *data,
 				continue;
 			}
 			if (!merged_init) {
-				array_init(&merged);
+				array_init_size(&merged, zend_hash_num_elements(Z_ARRVAL_P(cond)));
 				merged_init = 1;
 			}
 			ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(cond), idx, k, v) {

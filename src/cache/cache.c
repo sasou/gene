@@ -1608,7 +1608,7 @@ PHP_METHOD(gene_cache, cachedVersion)
 	}
 	{
 		zval data_new, cur_data, cur_version;
-		array_init(&cur_version);
+		ZVAL_EMPTY_ARRAY(&cur_version);
 		gene_cache_fill(&key, obj, args, &cur_data, 0);
 		if (EG(exception)) {
 			zval_ptr_dtor(&cur_data);

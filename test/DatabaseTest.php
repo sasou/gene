@@ -512,6 +512,18 @@ class DatabaseTest
                 $this->fail('Pool::getInstance() should return null for an unknown name');
             }
             Pool::closeAll();
+            foreach ([8, 9] as $size) {
+                $batch = [];
+                for ($i = 0; $i < $size; ++$i) {
+                    $batch[] = Pool::create("snapshot_$i", 'dbtest', ['min' => 0, 'max' => 1]);
+                }
+                Pool::closeAll();
+                foreach ($batch as $i => $pool) {
+                    if (!$pool->stats()['closed'] || Pool::getInstance("snapshot_$i") !== null) {
+                        $this->fail("closeAll snapshot size $size failed at $i");
+                    }
+                }
+            }
             Pool::stopTimers();
             echo "✓ Pool::closeAll()/stopTimers() work\n";
 

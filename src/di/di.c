@@ -168,8 +168,10 @@ static zval *gene_di_get_ctx(gene_request_context *rctx, zend_string *name) {
 	 * below may call Di::alias() and rehash/replace the alias table, which
 	 * would dangle a borrowed pointer. */
 	zend_string *resolved_name = gene_di_resolve_alias(rctx, name);
-	entrys = gene_di_regs_ctx(rctx);
-	if ((pzval = zend_hash_find(Z_ARRVAL_P(entrys), resolved_name)) != NULL) {
+	/* A missing optional service must not allocate a per-context registry. */
+	entrys = &rctx->di_regs;
+	if (EXPECTED(Z_TYPE_P(entrys) == IS_ARRAY) &&
+			(pzval = zend_hash_find(Z_ARRVAL_P(entrys), resolved_name)) != NULL) {
 		return pzval;
 	}
 	/* [V3-4.1] di_alias moved into the lazily-allocated cold block; probe
@@ -221,6 +223,9 @@ static zval *gene_di_get_ctx(gene_request_context *rctx, zend_string *name) {
 	/* [GENE_PERF:2026-09-21 V3-5] Registry miss → config fallback is the cold
 	 * path; registry hits return above. */
 	if (UNEXPECTED(cache && Z_TYPE_P(cache) == IS_ARRAY)) {
+		if (Z_TYPE_P(entrys) != IS_ARRAY) {
+			entrys = gene_di_regs_ctx(rctx);
+		}
     	if ((class = zend_hash_str_find(Z_ARRVAL_P(cache), ZEND_STRL("class"))) == NULL) {
 		if (resolved_name_owned) zend_string_release(resolved_name);
     		 php_error_docref(NULL, E_ERROR, "Factory need a valid class.");
@@ -326,7 +331,7 @@ zval *gene_class_instance(zval *obj, zval *class_name, zval *params) {
 		}
 
 		gene_di_note_key(Z_STR_P(class_name));
-		if ((ppzval = zend_hash_str_update(Z_ARRVAL_P(entrys), Z_STRVAL_P(class_name), Z_STRLEN_P(class_name), obj)) != NULL ) {
+		if ((ppzval = zend_hash_update(Z_ARRVAL_P(entrys), Z_STR_P(class_name), obj)) != NULL ) {
 			ZVAL_UNDEF(obj);
 			return ppzval;
 		}
