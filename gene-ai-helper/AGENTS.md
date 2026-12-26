@@ -1,6 +1,6 @@
 # Gene 框架 — AI 协作说明
 
-Gene 是 **PHP 扩展**（`extension=gene`），版本线 **6.2.x**，要求 **PHP 8.0–8.6**。完整协作约定见 `.kiro/steering/gene-framework-app.md`；处理 Controller、Service、Model、路由、配置或 Swoole 业务代码前必须读取。
+Gene 是 **PHP 扩展**（`extension=gene`），版本线 **6.2.x**，要求 **PHP 8.0–8.6**。完整协作约定见 `gene-ai-helper/steering/gene-framework-app.md`；处理 Controller、Service、Model、路由、配置或 Swoole 业务代码前必须读取。
 
 ## 硬性原则
 
@@ -15,7 +15,7 @@ Gene 是 **PHP 扩展**（`extension=gene`），版本线 **6.2.x**，要求 **P
 
 | 文件 | 用途 |
 |------|------|
-| `.kiro/steering/gene-framework-app.md` | 完整分层、控制器、路由、配置、缓存、环境分流与质量约定 |
+| `steering/gene-framework-app.md` | 完整分层、控制器、路由、配置、缓存、环境分流与质量约定 |
 | `gene-ai-helper/skills/gene-framework/SKILL.md` | Gene framework skill |
 | `gene-ai-helper/skills/gene-framework/reference.md` | API 参考 |
 | `gene-ai-helper/skills/gene-framework/swoole.md` | Swoole / 连接池细则；涉及 Swoole 时必读 |

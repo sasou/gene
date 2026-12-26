@@ -1,6 +1,6 @@
 # Gene 扩展协作指南
 
-本文提供仓库入口。构建细节和修改代码时必须保持的行为约定已拆到 `.kiro/steering/`，由 Kiro 按任务或文件加载；未自动命中时，动手前必须主动读取对应文件。
+本文提供仓库入口。构建细节和修改代码时必须保持的行为约定已拆到 `gene-ai-helper/steering/`，按任务或涉及文件按需读取；未自动注入上下文时，动手前必须主动打开对应文件。
 
 ## 仓库导航
 
@@ -13,21 +13,21 @@
 | `plan/` | 演进计划；`.closed.md` 表示已关闭、只读，索引见 `plan/README.md` |
 | `docs/` | 用户文档，包括 INI 配置参考 |
 | `demo/` | FPM、CLI、Swoole 示例应用 |
-| `gene-ai-helper/` | AI 协作规则与 skill |
+| `gene-ai-helper/` | AI 协作规则、skill 与 `steering/` 专题约定 |
 | `gene-ide-helper/` | IDE stub |
 
 ## 按需规则
 
 | 任务 | 开始前读取 |
 |------|------------|
-| macOS 构建、安装、加载验证 | `.kiro/steering/build-macos.md` |
-| Windows 构建、工具链、DLL 部署、批量构建 | `.kiro/steering/build-windows.md` |
-| Cache、Worker、Memory、Session | `.kiro/steering/cache-worker.md` |
-| Mysql、Sqlite、Pgsql、Mssql、Pool、ORM | `.kiro/steering/database-orm.md` |
-| DI、View、Router、Validate、Request、安全策略 | `.kiro/steering/http-mvc.md` |
-| `Application::load`、连接池、日志、运行时资源 | `.kiro/steering/runtime-resources.md` |
-| Demo、FPM/Swoole 验收 | `.kiro/steering/demo-acceptance.md` |
-| Gene PHP 业务代码、Controller、Service、Model、路由 | `.kiro/steering/gene-framework-app.md` |
+| macOS 构建、安装、加载验证 | `gene-ai-helper/steering/build-macos.md` |
+| Windows 构建、工具链、DLL 部署、批量构建 | `gene-ai-helper/steering/build-windows.md` |
+| Cache、Worker、Memory、Session | `gene-ai-helper/steering/cache-worker.md` |
+| Mysql、Sqlite、Pgsql、Mssql、Pool、ORM | `gene-ai-helper/steering/database-orm.md` |
+| DI、View、Router、Validate、Request、安全策略 | `gene-ai-helper/steering/http-mvc.md` |
+| `Application::load`、连接池、日志、运行时资源 | `gene-ai-helper/steering/runtime-resources.md` |
+| Demo、FPM/Swoole 验收 | `gene-ai-helper/steering/demo-acceptance.md` |
+| Gene PHP 业务代码、Controller、Service、Model、路由 | `gene-ai-helper/steering/gene-framework-app.md` |
 
 修改相关模块时，必须保持对应文件中的语义，并补充或更新回归测试。各子系统的详细用法仍以对应目录的 `README.md` 为准。
 
