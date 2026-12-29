@@ -435,7 +435,11 @@ static int gene_webscan_is_white(zval *server, zend_string *path, zval *white_di
                 while (cur < end) {
                     const char *sep = memchr(cur, '&', end - cur);
                     size_t n = (size_t)((sep ? sep : end) - cur);
+#if PHP_VERSION_ID >= 80200
                     if (zend_string_equals_cstr(query_item, cur, n)) {
+#else
+                    if (ZSTR_LEN(query_item) == n && memcmp(ZSTR_VAL(query_item), cur, n) == 0) {
+#endif
                         hit = 1;
                         break;
                     }
