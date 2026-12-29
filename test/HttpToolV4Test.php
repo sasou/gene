@@ -45,4 +45,4 @@ try {
 } finally {
     unlink($file);
 }
-echo "HTTP/tool V4 OK\n";
+echo "✓ HTTP/tool V4 OK\n";

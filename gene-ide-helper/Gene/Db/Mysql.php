@@ -152,7 +152,7 @@ class Mysql
     /**
      * in
      *
-     * @param string $in 含 in(?) 占位符的 SQL 片段
+     * @param string $in 列名（如 'id'），或含 in(?) 占位符的 SQL 片段
      * @param array|mixed|null $fields 值（数组或标量）
      * @return static
      */

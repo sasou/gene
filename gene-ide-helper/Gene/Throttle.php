@@ -15,7 +15,7 @@ namespace Gene;
  * Store dispatch: Gene\Memory → C incr-with-ttl under wrlock;
  * Gene\Cache\Redis → one Lua (INCR + EXPIRE on create);
  * memcached/phpredis-shaped stores → add / set(nx,ex) fallback.
- * A store outage returns -1 from hit() and fail-opens attempt().
+ * A store outage returns -1 from hit(); attempt() then allows the call unless $fail_closed is true.
  */
 final class Throttle
 {
@@ -48,7 +48,7 @@ final class Throttle
      * @param int $ttl window seconds (default 3600)
      * @return bool
      */
-    public static function attempt($store, $key, $max, $ttl = 3600) {}
+    public static function attempt($store, $key, $max, $ttl = 3600, $fail_closed = false) {}
 
     /**
      * @param object $store

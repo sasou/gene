@@ -481,7 +481,7 @@ PHP_METHOD(gene_memcached, set)
  */
 PHP_METHOD(gene_memcached, __call) {
 	zval *self = getThis(), *object = NULL, *params = NULL, ret;
-	zend_long methodlen;
+	size_t methodlen;
 	char *method;
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "sz", &method, &methodlen, &params) == FAILURE) {
 		RETURN_NULL();

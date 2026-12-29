@@ -32,6 +32,7 @@
 #include "../orm/orm.h"
 #include "../exception/exception.h"
 #include "pdo.h"
+#include "pool.h"
 
 /* [GENE_PERF:2026-09-21 V3-3.2] Resolve the driver property slots once per
  * MINIT. The order must match gene_db_prop_id. A missing entry is a build-time
@@ -498,7 +499,7 @@ char *gene_quote_table(const char *name, char oq, char cq) /*{{{*/
 {
     smart_str dst = {0};
     size_t len = strlen(name);
-    if (INI_BOOL("gene.db_strict_identifiers") && !gene_strict_name(name, len)) return str_init("");
+    if (GENE_INI_BOOL("gene.db_strict_identifiers") && !gene_strict_name(name, len)) return str_init("");
     if (len == 0) return str_init("");
     /* [GENE_AUDIT:2026-07-05 P2-N1] Pre-quoted passthrough requires no
      * injection markers — see gene_quote_segment. Dirty input falls through
@@ -562,7 +563,7 @@ char *gene_quote_columns(const char *name, char oq, char cq) /*{{{*/
             size_t ilen = i - start, b = 0, e = ilen;
             while (b < e && (item[b] == ' ' || item[b] == '\t' || item[b] == '\n' || item[b] == '\r')) b++;
             while (e > b && (item[e-1] == ' ' || item[e-1] == '\t' || item[e-1] == '\n' || item[e-1] == '\r')) e--;
-            if (INI_BOOL("gene.db_strict_identifiers") && !(e-b == 1 && item[b] == '*') && !gene_strict_name(item+b, e-b)) {
+            if (GENE_INI_BOOL("gene.db_strict_identifiers") && !(e-b == 1 && item[b] == '*') && !gene_strict_name(item+b, e-b)) {
                 smart_str_free(&dst);
                 return str_init("");
             }
@@ -697,11 +698,11 @@ void array_to_string(zval *array, char **result, char oq, char cq)
     		pre = 1;
     	}
         if ( Z_TYPE_P(value) == IS_OBJECT ) convert_to_string(value);
-        if (INI_BOOL("gene.db_strict_identifiers") && Z_TYPE_P(value) != IS_STRING) {
+        if (GENE_INI_BOOL("gene.db_strict_identifiers") && Z_TYPE_P(value) != IS_STRING) {
             zend_value_error("Expected an identifier in fields");
             break;
         }
-        if (Z_TYPE_P(value) == IS_STRING && (INI_BOOL("gene.db_strict_identifiers") || isalpha((unsigned char)*Z_STRVAL_P(value)))) {
+        if (Z_TYPE_P(value) == IS_STRING && (GENE_INI_BOOL("gene.db_strict_identifiers") || isalpha((unsigned char)*Z_STRVAL_P(value)))) {
 			char *quoted = gene_quote_columns(Z_STRVAL_P(value), oq, cq);
 			smart_str_appends(&field_str, quoted);
 			efree(quoted);
@@ -727,11 +728,11 @@ void mssql_array_to_string(zval *array, char **result, char oq, char cq)
     		pre = 1;
     	}
         if ( Z_TYPE_P(value) == IS_OBJECT ) convert_to_string(value);
-        if (INI_BOOL("gene.db_strict_identifiers") && Z_TYPE_P(value) != IS_STRING) {
+        if (GENE_INI_BOOL("gene.db_strict_identifiers") && Z_TYPE_P(value) != IS_STRING) {
             zend_value_error("Expected an identifier in fields");
             break;
         }
-        if (Z_TYPE_P(value) == IS_STRING && (INI_BOOL("gene.db_strict_identifiers") || isalpha((unsigned char)*Z_STRVAL_P(value)))) {
+        if (Z_TYPE_P(value) == IS_STRING && (GENE_INI_BOOL("gene.db_strict_identifiers") || isalpha((unsigned char)*Z_STRVAL_P(value)))) {
 			char *quoted = gene_quote_columns(Z_STRVAL_P(value), oq, cq);
 			smart_str_appends(&field_str, quoted);
 			efree(quoted);
@@ -1370,19 +1371,123 @@ bool gene_db_batch_valid(zval *rows, zval **first)
     return true;
 }
 
-bool gene_db_retry_read(zval *pdo, const char *sql)
+static bool gene_db_word_in(const char *word, size_t len, const char *const *list)
+{
+    for (; *list; list++) {
+        if (strlen(*list) == len && !strncasecmp(word, *list, len)) return true;
+    }
+    return false;
+}
+
+/* True only for a single SELECT that is certain to have no side effects.
+ * Anything not recognized (unknown functions, locks, comments, variables,
+ * escapes inside literals) is refused. */
+bool gene_db_retry_read(const char *sql)
+{
+    static const char *const refused[] = {"for", "into", "lock", NULL};
+    static const char *const before_paren[] = {
+        "select", "distinct", "all", "any", "from", "join", "on", "where", "and", "or", "not", "in", "exists",
+        "having", "by", "union", "when", "then", "else", "like", "between", "top", "using",
+        "count", "sum", "min", "max", "avg", "coalesce", "ifnull", "nullif", "length", "lower", "upper",
+        "abs", "round", NULL
+    };
+    const char *word = NULL;
+    size_t len = 0;
+    bool callable = false; /* previous token is a quoted or qualified name */
+    bool dot = false;
+
+    while (isspace((unsigned char)*sql)) sql++;
+    if (strncasecmp(sql, "select", 6) || !isspace((unsigned char)sql[6])) return false;
+    while (*sql) {
+        unsigned char c = (unsigned char)*sql;
+        if (isspace(c)) { sql++; continue; }
+        if (isalnum(c) || c == '_' || c >= 0x80) {
+            bool dotted = dot;
+            dot = false;
+            word = sql;
+            while (isalnum((unsigned char)*sql) || *sql == '_' || (unsigned char)*sql >= 0x80) sql++;
+            len = (size_t)(sql - word);
+            callable = dotted;
+            if (!dotted && gene_db_word_in(word, len, refused)) return false;
+            continue;
+        }
+        if (c == '\'' || c == '"' || c == '`' || c == '[') {
+            char end = c == '[' ? ']' : (char)c;
+            for (sql++; *sql && *sql != end; sql++) {
+                if (*sql == '\\') return false;
+            }
+            if (!*sql++) return false;
+            word = NULL;
+            callable = true;
+            dot = false;
+            continue;
+        }
+        if (c == ';' || c == '@' || c == '#' || c == '$' || c == '\\' ||
+            (c == '-' && sql[1] == '-') || (c == '/' && sql[1] == '*')) return false;
+        if (c == '(' && (callable || (word && !gene_db_word_in(word, len, before_paren)))) return false;
+        callable = dot = c == '.';
+        word = NULL;
+        sql++;
+    }
+    return true;
+}
+
+bool gene_db_in_tx(zval *pdo)
 {
     zval tx;
-    bool ok;
-    while (*sql && isspace((unsigned char)*sql)) sql++;
-    if (strncasecmp(sql, "select", 6) || !isspace((unsigned char)sql[6]) || strpbrk(sql, ";@(/")) return false;
-    for (const char *p = sql; *p; p++) {
-        if (!strncasecmp(p, "for", 3) || !strncasecmp(p, "into", 4) || !strncasecmp(p, "lock", 4)) return false;
-    }
+    bool in;
     gene_pdo_in_transaction(pdo, &tx);
-    ok = !EG(exception) && Z_TYPE(tx) == IS_FALSE;
+    in = !EG(exception) && zend_is_true(&tx);
     zval_ptr_dtor(&tx);
+    return in;
+}
+
+bool gene_db_recover(gene_db_link *link, bool in_tx, bool end_tx)
+{
+    zend_object *saved = EG(exception);
+    zend_object *obj = gene_strip_obj(link->self);
+    zval *prop, dead, off;
+    bool ok = false;
+
+    if (!saved) return false;
+    /* Parked first: PHP calls are no-ops while an exception is pending. */
+    EG(exception) = NULL;
+    if (!checkPdoError(saved) && !(end_tx && gene_db_in_tx(zend_read_property(link->ce, obj, link->pdo_key, link->pdo_len, 1, NULL)))) {
+        gene_discard_current_exception();
+        EG(exception) = saved;
+        return false;
+    }
+    /* Detach from the pool first, so free()/__destruct cannot hand the dead
+     * connection to another borrower. */
+    prop = zend_read_property(link->ce, obj, link->pool_key, link->pool_len, 1, NULL);
+    if (prop && Z_TYPE_P(prop) == IS_OBJECT) {
+        gene_pool_notify_remove(link->ce, link->self, link->pool_key, link->pool_len);
+        zend_update_property_null(link->ce, obj, link->pool_key, link->pool_len);
+    }
+    /* Inside a transaction the dead connection stays: a fresh one would run
+     * the remaining statements in autocommit mode. */
+    if (!in_tx) {
+        prop = zend_read_property(link->ce, obj, link->pdo_key, link->pdo_len, 1, NULL);
+        ZVAL_COPY(&dead, prop);
+        if (Z_TYPE(dead) == IS_OBJECT) gene_orm_version_discard(&dead);
+        ZVAL_FALSE(&off);
+        zend_update_property(link->ce, obj, link->pdo_key, link->pdo_len, &off);
+        zval_ptr_dtor(&dead);
+        ok = link->init(link->self, NULL) == 0 && !EG(exception);
+        if (!ok) gene_log_diag(E_WARNING, "Gene\\Db: connection lost and reconnect failed");
+    }
+    gene_discard_current_exception();
+    EG(exception) = saved;
     return ok;
+}
+
+bool gene_db_revive(gene_db_link *link)
+{
+    zval *pdo = zend_read_property(link->ce, gene_strip_obj(link->self), link->pdo_key, link->pdo_len, 1, NULL);
+    if (EXPECTED(!pdo || Z_TYPE_P(pdo) != IS_FALSE)) return true;
+    if (link->init(link->self, NULL) == 0 && !EG(exception)) return true;
+    if (!EG(exception)) zend_throw_exception_ex(NULL, 0, "PDO reconnect failed");
+    return false;
 }
 
 static void gene_push_bind(zval *params, zval *v)
@@ -1423,6 +1528,19 @@ bool gene_db_in_fragment(smart_str *out, const char *s, size_t len, zval *fields
             gene_push_bind(params, v);
         } ZEND_HASH_FOREACH_END();
         smart_str_appends(out, q);
+        return true;
+    }
+    /* Column form: in('id', [1, 2]) => id in(?,?). */
+    if (!strpbrk(s, "?()")) {
+        bool comma = false;
+        smart_str_appends(out, s);
+        smart_str_appends(out, " in(");
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields), v) {
+            smart_str_appends(out, comma ? ",?" : "?");
+            comma = true;
+            gene_push_bind(params, v);
+        } ZEND_HASH_FOREACH_END();
+        smart_str_appendc(out, ')');
         return true;
     }
 invalid:

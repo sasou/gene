@@ -465,7 +465,7 @@ static int gene_http_option_known(zend_string *key) {
 	static const char *known[] = {
 		"method", "url", "headers", "query", "json", "body", "form", "files",
 		"timeout", "connect_timeout", "ssl_verify", "retry", "stream", "sse",
-		"sse_forward", "discard_body", "keep_alive"
+		"sse_forward", "discard_body", "keep_alive", "follow", "max_redirects"
 	};
 	size_t i;
 	for (i = 0; i < sizeof(known) / sizeof(known[0]); i++) {

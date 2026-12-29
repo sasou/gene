@@ -1,6 +1,6 @@
 # Gene 扩展正确性与安全修复 —— V4
 
-> 状态：**A–E 已实施首轮修订，待跨环境验收**。下文证据为修订前记录。
+> 状态：**A–E 已实施并完成一轮复核修正，待跨环境验收**。下文证据为修订前记录。
 > 谱系：承接 [Performance-tuning-V3.closed.md](Performance-tuning-V3.closed.md)、[framework-review-2026-12.md](framework-review-2026-12.md)。后者已修复的项（两池巡检游标、`load_file` mtime 提交、`cache_easy` 所有权、`log_keep_open` 生命周期）本文不重复。
 > 依据：对 `src/` 全量 C 源码的静态审查，按模块分四组并行完成。证据级别：「已确认」表示读源码确认代码路径；「疑似」表示依赖调用方用法或运行时条件。**全部条目尚未编译复现**，实施前须先补 `audit/repro/` 或 `test/*Test.php` 用例。
 > 排除：根 `AGENTS.md`「行为约定」中有意写明的语义不列为缺陷；仅 V4-D13 作为「设计层面」风险列出。
@@ -161,5 +161,19 @@ V4-H7 置信度为「疑似」（需应用复用 secret），其余已确认。
 - `test/cache_v4_regression.php`：见 `docs/cache-v4.md`。
 - `test/HttpToolV4Test.php`：见 `docs/http-tool-v4.md`，旧令牌需重新签发。
 - `test/v4_defense.php`：见 `docs/v4-defense.md`，Execute 默认关闭。
+
+2026-12-29 复核修正（首轮实现中的问题）：
+
+| 条目 | 问题 | 修正 |
+|---|---|---|
+| V4-C8 | 除 `cachedVersion` 外，五个版本接口在首次 `updateVersion` 前永不命中 | 六个接口共用补种逻辑 |
+| V4-D3/D4 | 写入或事务内断线后死连接留在句柄并可能归还连接池；`prepare` 阶段断线不处理；含括号或列名含 `for` 的 SELECT 不重试 | 统一恢复流程，按词法判定只读，见 `docs/db-v4.md` |
+| V4-D7 | `Db::in('id', [...])` 列名形式被误拒 | 恢复 |
+| V4-D9 | Query 写入告警可被错误处理器转成异常而中断写入 | 改为只写日志 |
+| V4-C10 | Redis 只读重试仅覆盖三个命令 | 扩充只读命令表 |
+| V4-H 系列 | `Http` 的 `follow`、`max_redirects` 被报为未知选项 | 加入已知选项 |
+| 其他 | 新增代码直接使用 `INI_BOOL`，PHP 8.6 无法编译；四个驱动源码中的标点被损坏 | 改用 `GENE_INI_BOOL`；恢复字符 |
+
+回归用例 `test/V4RegressionTest.php` 已接入 TestRunner，并带跑上述独立脚本。
 
 尚未逐项独立复现或分提交；真实外部数据库、缓存服务、FPM/Swoole 和其他 ABI 未完成验收。

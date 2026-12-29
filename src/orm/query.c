@@ -20,6 +20,7 @@
 
 #include "../gene.h"
 #include "../db/pdo.h"
+#include "../exception/exception.h"
 #include "orm.h"
 
 zend_class_entry *gene_orm_query_ce;
@@ -276,8 +277,8 @@ static int gene_orm_query_apply(zval *self, zval *db, int mode, zval *data,
 	case GENE_ORM_Q_INCREMENT:
 	case GENE_ORM_Q_DECREMENT: {
         if (zend_is_true(zend_read_property(gene_orm_query_ce, gene_strip_obj(self), ZEND_STRL("hasVersionKeys"), 1, NULL))) {
-            php_error_docref(NULL, E_WARNING, "Query writes do not invalidate versionKeys; use Model writes or invalidate manually");
-            if (EG(exception)) return FAILURE;
+            /* Log only: an error handler that throws must not abort the write. */
+            gene_log_diag(E_WARNING, "Query writes do not invalidate versionKeys; use Model writes or invalidate manually");
         }
 		ZVAL_STR_COPY(&args[0], Z_STR_P(table_zv));
 		if (mode == GENE_ORM_Q_UPDATE) {

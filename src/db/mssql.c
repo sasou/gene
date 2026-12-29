@@ -298,8 +298,22 @@ bool mssqlInitPdo (zval * self, zval *config) {
 	return 0;
 }
 
+static gene_db_link mssqlLink(zval *self)
+{
+	gene_db_link link = { gene_db_mssql_ce, self, ZEND_STRL(GENE_DB_MSSQL_POOL), ZEND_STRL(GENE_DB_MSSQL_PDO), mssqlInitPdo };
+	return link;
+}
+
+static bool mssqlRecover(zval *self, bool in_tx)
+{
+	gene_db_link link = mssqlLink(self);
+	return gene_db_recover(&link, in_tx, 0);
+}
+
 bool gene_mssql_pdo_execute (zval *self, zval *statement)
 {
+	gene_db_link link = mssqlLink(self);
+	if (!gene_db_revive(&link)) { ZVAL_NULL(statement); return 0; }
 	zval *pdo_object = NULL, *params = NULL, *pdo_sql = NULL, *pdo_join = NULL, *pdo_where = NULL, *pdo_group = NULL,*pdo_having = NULL, *pdo_union = NULL,*pdo_order = NULL, *pdo_limit = NULL, *pdo_lock = NULL;
 	zval retval;
 	smart_str sql = {0};
@@ -354,48 +368,43 @@ bool gene_mssql_pdo_execute (zval *self, zval *statement)
 	}
 
 	if (!sql.s) { ZVAL_NULL(statement); zend_value_error("Expected a SQL statement"); return 0; }
-    bool retry_read = gene_db_retry_read(pdo_object, ZSTR_VAL(sql.s));
-    if (EG(exception)) { ZVAL_NULL(statement); smart_str_free(&sql); return 0; }
-    gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
-	if (Z_TYPE_P(statement) == IS_OBJECT) {
-		params = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_DATA]);
-		//execute
-		ZVAL_NULL(&retval);
+	/* Taken before the statement runs: a dead link may report any state. */
+	bool in_tx = gene_db_in_tx(pdo_object);
+	if (EG(exception)) { ZVAL_NULL(statement); smart_str_free(&sql); return 0; }
+	params = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_DATA]);
+	ZVAL_NULL(&retval);
+	gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
+	if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) {
 		gene_pdo_statement_execute(statement, params, &retval);
-
-    	if (EG(exception)) {
-            if (retry_read && checkPdoError(EG(exception))) {
-    			zend_clear_exception();
-    			/* If using pool, notify that the broken connection is lost */
-    			gene_pool_notify_remove(gene_db_mssql_ce, self, ZEND_STRL(GENE_DB_MSSQL_POOL));
-                if (mssqlInitPdo(self, NULL) != 0 || EG(exception)) {
-                    if (!EG(exception)) zend_throw_exception_ex(NULL, 0, "PDO reconnect failed");
-                    zval_ptr_dtor(&retval);
-                    smart_str_free(&sql);
-                    return 0;
-                }
-    			pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
-    			/* Free old PDOStatement before re-prepare to prevent leak */
-    			zval_ptr_dtor(statement);
-    			gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
-    			zval_ptr_dtor(&retval);
-                ZVAL_NULL(&retval);
-                if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) gene_pdo_statement_execute(statement, params, &retval);
-    		}
-    	}
-		if (!GENE_G(run_environment)) {
+	}
+	/* Native prepares surface an idle disconnect in prepare(), so both steps
+	 * share this path. Writes keep the original exception and are never
+	 * replayed; the handle is reconnected for the next statement. */
+	if (EG(exception) && mssqlRecover(self, in_tx) && gene_db_retry_read(ZSTR_VAL(sql.s))) {
+		gene_discard_current_exception();
+		zval_ptr_dtor(statement);
+		zval_ptr_dtor(&retval);
+		ZVAL_NULL(&retval);
+		pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
+		gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
+		if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) {
+			gene_pdo_statement_execute(statement, params, &retval);
+		}
+		if (EG(exception)) mssqlRecover(self, 0);
+	}
+	if (Z_TYPE_P(statement) == IS_OBJECT && !GENE_G(run_environment)) {
 			markEnd(&db_end, &db_mssql_memory_end);
 			mssqlSaveHistory(&sql, params, &db_start, &db_end, &db_mssql_memory_start, &db_mssql_memory_end);
-		}
-		smart_str_free(&sql);
-		{
-			zend_bool success = Z_TYPE(retval) == IS_TRUE ? 1 : 0;
-			zval_ptr_dtor(&retval);
-			return success;
-		}
 	}
 	smart_str_free(&sql);
-    return 0;
+	if (EG(exception) || Z_TYPE_P(statement) == IS_UNDEF) {
+		/* Callers only release the statement on success. */
+		zval_ptr_dtor(statement);
+		ZVAL_NULL(statement);
+	}
+	bool success = Z_TYPE(retval) == IS_TRUE;
+	zval_ptr_dtor(&retval);
+	return success;
 }
 
 void mssql_init_where(zval *self, smart_str *where_str) {
@@ -847,7 +856,7 @@ PHP_METHOD(gene_db_mssql, execute)
 }
 /* }}} */
 
-/* [GENE_FEATURE:2026-08-06 F0-3] JOIN type whitelist �� anything outside this
+/* [GENE_FEATURE:2026-08-06 F0-3] JOIN type whitelist — anything outside this
  * set is rejected instead of interpolated into the SQL. Mirrors the MySQL
  * builder (gene_db_mysql_join_type). */
 static zend_bool gene_db_mssql_join_type(const char *type, size_t type_len, char *out, size_t out_size) {
@@ -1419,7 +1428,7 @@ PHP_METHOD(gene_db_mssql, print)
 	smart_str_0(&sql);
 	zval z_row, z_sql;
 	/* [GENE_FIX:2026-08-19] sql.s stays NULL when no statement was built
-	 * (fresh handle / right after reset) �� ZSTR_VAL(NULL) segfaults. */
+	 * (fresh handle / right after reset) — ZSTR_VAL(NULL) segfaults. */
 	ZVAL_STRING(&z_sql, sql.s ? ZSTR_VAL(sql.s) : "");
 	smart_str_free(&sql);
 
@@ -1437,8 +1446,11 @@ PHP_METHOD(gene_db_mssql, print)
 PHP_METHOD(gene_db_mssql, beginTransaction)
 {
 	zval *self = getThis(), *pdo_object = NULL;
+	gene_db_link link = mssqlLink(self);
+	if (!gene_db_revive(&link)) return;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
 	gene_pdo_begin_transaction(pdo_object, return_value);
+	if (EG(exception)) gene_db_recover(&link, 0, 0);
 }
 /* }}} */
 
@@ -1461,6 +1473,8 @@ PHP_METHOD(gene_db_mssql, rollBack)
 	zval *self = getThis(), *pdo_object = NULL;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
 	gene_pdo_rollback(pdo_object, return_value);
+	/* The transaction is over either way; do not keep a dead link. */
+	if (EG(exception)) mssqlRecover(self, 0);
 }
 /* }}} */
 
@@ -1473,6 +1487,8 @@ PHP_METHOD(gene_db_mssql, commit)
 	zval *self = getThis(), *pdo_object = NULL;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
 	gene_pdo_commit(pdo_object, return_value);
+	/* The transaction is over either way; do not keep a dead link. */
+	if (EG(exception)) mssqlRecover(self, 0);
 }
 /* }}} */
 
@@ -1488,8 +1504,15 @@ PHP_METHOD(gene_db_mssql, transaction)
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "f", &fci, &fcc) == FAILURE) {
 		return;
 	}
+	gene_db_link link = mssqlLink(self);
+	if (!gene_db_revive(&link)) return;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
+	bool nested = gene_db_in_tx(pdo_object);
+	if (EG(exception)) return;
 	gene_pdo_run_transaction(pdo_object, &fci, &fcc, return_value);
+	/* Only the outermost level may swap the connection. Still being in a
+	 * transaction here means its rollback failed, so the link is unusable. */
+	if (EG(exception) && !nested) gene_db_recover(&link, 0, 1);
 }
 /* }}} */
 
@@ -1514,7 +1537,7 @@ PHP_METHOD(gene_db_mssql, free)
 	if (pool && Z_TYPE_P(pool) == IS_OBJECT) {
 		gene_pool_return_pdo(gene_db_mssql_ce, self, ZEND_STRL(GENE_DB_MSSQL_POOL), ZEND_STRL(GENE_DB_MSSQL_PDO));
 	} else {
-		/* [GENE_FIX:2026-08-19 N3] No-pool handle �� see Db\Mysql::free(). */
+		/* [GENE_FIX:2026-08-19 N3] No-pool handle — see Db\Mysql::free(). */
 		zval *pdo = gene_db_prop_get(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);
 		gene_db_tx_hygiene(pdo, "Db\\Mssql handle freed");
 		gene_db_prop_set_null(gene_strip_obj(self), gene_db_mssql_prop[GENE_DB_PROP_PDO]);

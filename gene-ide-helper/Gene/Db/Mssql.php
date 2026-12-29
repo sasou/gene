@@ -127,7 +127,7 @@ class Mssql
     /**
      * in
      * 
-     * @param mixed $in in
+     * @param string $in 列名（如 'id'），或含 in(?) 占位符的 SQL 片段
      * @param mixed $fields fields
      * @return mixed
      */

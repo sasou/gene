@@ -186,7 +186,7 @@ void sqlite_reset_sql_params(zval *self)
 	gene_db_prop_set_null(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_ORDER]);
 	gene_db_prop_set_null(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_LIMIT]);
 	/* [GENE_FEATURE:2026-08-18 3.4] M8: clear the LOCK fragment with every
-	 * other SQL part (unused on sqlite �� no-op lock methods �� but kept for
+	 * other SQL part (unused on sqlite — no-op lock methods — but kept for
 	 * cross-driver symmetry). */
 	gene_db_prop_set_null(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_LOCK]);
     gene_db_prop_set_null(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_DATA]);
@@ -314,8 +314,22 @@ bool sqliteInitPdo (zval * self, zval *config) {
 	return 0;
 }
 
+static gene_db_link sqliteLink(zval *self)
+{
+	gene_db_link link = { gene_db_sqlite_ce, self, ZEND_STRL(GENE_DB_SQLITE_POOL), ZEND_STRL(GENE_DB_SQLITE_PDO), sqliteInitPdo };
+	return link;
+}
+
+static bool sqliteRecover(zval *self, bool in_tx)
+{
+	gene_db_link link = sqliteLink(self);
+	return gene_db_recover(&link, in_tx, 0);
+}
+
 bool gene_sqlite_pdo_execute (zval *self, zval *statement)
 {
+	gene_db_link link = sqliteLink(self);
+	if (!gene_db_revive(&link)) { ZVAL_NULL(statement); return 0; }
 	zval *pdo_object = NULL, *params = NULL, *pdo_sql = NULL, *pdo_join = NULL, *pdo_where = NULL, *pdo_group = NULL,*pdo_having = NULL, *pdo_union = NULL,*pdo_order = NULL, *pdo_limit = NULL, *pdo_lock = NULL;
 	zval retval;
 	smart_str sql = {0};
@@ -372,48 +386,43 @@ bool gene_sqlite_pdo_execute (zval *self, zval *statement)
 	}
 
 	if (!sql.s) { ZVAL_NULL(statement); zend_value_error("Expected a SQL statement"); return 0; }
-    bool retry_read = gene_db_retry_read(pdo_object, ZSTR_VAL(sql.s));
-    if (EG(exception)) { ZVAL_NULL(statement); smart_str_free(&sql); return 0; }
-    gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
-	if (Z_TYPE_P(statement) == IS_OBJECT) {
-		params = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_DATA]);
-		//execute
-		ZVAL_NULL(&retval);
+	/* Taken before the statement runs: a dead link may report any state. */
+	bool in_tx = gene_db_in_tx(pdo_object);
+	if (EG(exception)) { ZVAL_NULL(statement); smart_str_free(&sql); return 0; }
+	params = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_DATA]);
+	ZVAL_NULL(&retval);
+	gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
+	if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) {
 		gene_pdo_statement_execute(statement, params, &retval);
-
-    	if (EG(exception)) {
-            if (retry_read && checkPdoError(EG(exception))) {
-    			zend_clear_exception();
-    			/* If using pool, notify that the broken connection is lost */
-    			gene_pool_notify_remove(gene_db_sqlite_ce, self, ZEND_STRL(GENE_DB_SQLITE_POOL));
-                if (sqliteInitPdo(self, NULL) != 0 || EG(exception)) {
-                    if (!EG(exception)) zend_throw_exception_ex(NULL, 0, "PDO reconnect failed");
-                    zval_ptr_dtor(&retval);
-                    smart_str_free(&sql);
-                    return 0;
-                }
-    			pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
-    			/* Free old PDOStatement before re-prepare to prevent leak */
-    			zval_ptr_dtor(statement);
-    			gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
-    			zval_ptr_dtor(&retval);
-                ZVAL_NULL(&retval);
-                if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) gene_pdo_statement_execute(statement, params, &retval);
-    		}
-    	}
-		if (!GENE_G(run_environment)) {
+	}
+	/* Native prepares surface an idle disconnect in prepare(), so both steps
+	 * share this path. Writes keep the original exception and are never
+	 * replayed; the handle is reconnected for the next statement. */
+	if (EG(exception) && sqliteRecover(self, in_tx) && gene_db_retry_read(ZSTR_VAL(sql.s))) {
+		gene_discard_current_exception();
+		zval_ptr_dtor(statement);
+		zval_ptr_dtor(&retval);
+		ZVAL_NULL(&retval);
+		pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
+		gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
+		if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) {
+			gene_pdo_statement_execute(statement, params, &retval);
+		}
+		if (EG(exception)) sqliteRecover(self, 0);
+	}
+	if (Z_TYPE_P(statement) == IS_OBJECT && !GENE_G(run_environment)) {
 			markEnd(&db_end, &db_sqlite_memory_end);
 			sqliteSaveHistory(&sql, params, &db_start, &db_end, &db_sqlite_memory_start, &db_sqlite_memory_end);
-		}
-		smart_str_free(&sql);
-		{
-			zend_bool success = Z_TYPE(retval) == IS_TRUE ? 1 : 0;
-			zval_ptr_dtor(&retval);
-			return success;
-		}
 	}
 	smart_str_free(&sql);
-    return 0;
+	if (EG(exception) || Z_TYPE_P(statement) == IS_UNDEF) {
+		/* Callers only release the statement on success. */
+		zval_ptr_dtor(statement);
+		ZVAL_NULL(statement);
+	}
+	bool success = Z_TYPE(retval) == IS_TRUE;
+	zval_ptr_dtor(&retval);
+	return success;
 }
 
 /*
@@ -526,7 +535,7 @@ PHP_METHOD(gene_db_sqlite, count)
 /* }}} */
 
 
-/* Shared INSERT builder. ignore=1 �� INSERT OR IGNORE (sqlite idempotent
+/* Shared INSERT builder. ignore=1 → INSERT OR IGNORE (sqlite idempotent
  * write, equivalent to MySQL INSERT IGNORE). */
 static void gene_db_sqlite_do_insert(zval *self, char *table, zval *fields, zend_bool ignore)
 {
@@ -576,7 +585,7 @@ PHP_METHOD(gene_db_sqlite, insert)
 
 /*
  * {{{ public gene_db_sqlite::insertIgnore($table, $fields)
- * [GENE_FEATURE:2026-08-18 3.3] INSERT OR IGNORE �� sqlite equivalent of
+ * [GENE_FEATURE:2026-08-18 3.3] INSERT OR IGNORE — sqlite equivalent of
  * MySQL INSERT IGNORE. Lazy like insert(): execute via lastId()/affectedRows(). */
 PHP_METHOD(gene_db_sqlite, insertIgnore)
 {
@@ -894,7 +903,7 @@ PHP_METHOD(gene_db_sqlite, execute)
 }
 /* }}} */
 
-/* [GENE_FEATURE:2026-08-06 F0-2] JOIN type whitelist �� anything outside this
+/* [GENE_FEATURE:2026-08-06 F0-2] JOIN type whitelist — anything outside this
  * set is rejected instead of interpolated into the SQL. */
 static zend_bool gene_db_sqlite_join_type(const char *type, size_t type_len, char *out, size_t out_size) {
 	static const char *allowed[] = {
@@ -920,7 +929,7 @@ static zend_bool gene_db_sqlite_join_type(const char *type, size_t type_len, cha
 
 /* [GENE_FEATURE:2026-08-06 F0-2] Build the ON clause from a structured
  * assoc array (leftColumn => rightColumn); both sides go through the
- * identifier quoting path. Raw strings are deliberately NOT accepted �� a
+ * identifier quoting path. Raw strings are deliberately NOT accepted — a
  * free-form ON string would open a new injection surface around the
  * "?" placeholder binding used for data values. */
 static zend_bool gene_db_sqlite_build_on(zval *on, smart_str *out) {
@@ -1277,7 +1286,7 @@ PHP_METHOD(gene_db_sqlite, lockForUpdate)
 {
 	zval *self = getThis();
 	php_error_docref(NULL, E_NOTICE,
-		"Gene\\Db\\Sqlite::lockForUpdate() is a no-op �� SQLite has no FOR UPDATE syntax");
+		"Gene\\Db\\Sqlite::lockForUpdate() is a no-op — SQLite has no FOR UPDATE syntax");
 	RETURN_ZVAL(self, 1, 0);
 }
 
@@ -1285,7 +1294,7 @@ PHP_METHOD(gene_db_sqlite, sharedLock)
 {
 	zval *self = getThis();
 	php_error_docref(NULL, E_NOTICE,
-		"Gene\\Db\\Sqlite::sharedLock() is a no-op �� SQLite has no shared-lock syntax");
+		"Gene\\Db\\Sqlite::sharedLock() is a no-op — SQLite has no shared-lock syntax");
 	RETURN_ZVAL(self, 1, 0);
 }
 
@@ -1445,7 +1454,7 @@ PHP_METHOD(gene_db_sqlite, print)
 	smart_str_0(&sql);
 	zval z_row, z_sql;
 	/* [GENE_FIX:2026-08-19] sql.s stays NULL when no statement was built
-	 * (fresh handle / right after reset) �� ZSTR_VAL(NULL) segfaults. */
+	 * (fresh handle / right after reset) — ZSTR_VAL(NULL) segfaults. */
 	ZVAL_STRING(&z_sql, sql.s ? ZSTR_VAL(sql.s) : "");
 	smart_str_free(&sql);
 
@@ -1463,8 +1472,11 @@ PHP_METHOD(gene_db_sqlite, print)
 PHP_METHOD(gene_db_sqlite, beginTransaction)
 {
 	zval *self = getThis(), *pdo_object = NULL;
+	gene_db_link link = sqliteLink(self);
+	if (!gene_db_revive(&link)) return;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
 	gene_pdo_begin_transaction(pdo_object, return_value);
+	if (EG(exception)) gene_db_recover(&link, 0, 0);
 }
 /* }}} */
 
@@ -1487,6 +1499,8 @@ PHP_METHOD(gene_db_sqlite, rollBack)
 	zval *self = getThis(), *pdo_object = NULL;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
 	gene_pdo_rollback(pdo_object, return_value);
+	/* The transaction is over either way; do not keep a dead link. */
+	if (EG(exception)) sqliteRecover(self, 0);
 }
 /* }}} */
 
@@ -1499,6 +1513,8 @@ PHP_METHOD(gene_db_sqlite, commit)
 	zval *self = getThis(), *pdo_object = NULL;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
 	gene_pdo_commit(pdo_object, return_value);
+	/* The transaction is over either way; do not keep a dead link. */
+	if (EG(exception)) sqliteRecover(self, 0);
 }
 /* }}} */
 
@@ -1514,8 +1530,15 @@ PHP_METHOD(gene_db_sqlite, transaction)
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "f", &fci, &fcc) == FAILURE) {
 		return;
 	}
+	gene_db_link link = sqliteLink(self);
+	if (!gene_db_revive(&link)) return;
 	pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
+	bool nested = gene_db_in_tx(pdo_object);
+	if (EG(exception)) return;
 	gene_pdo_run_transaction(pdo_object, &fci, &fcc, return_value);
+	/* Only the outermost level may swap the connection. Still being in a
+	 * transaction here means its rollback failed, so the link is unusable. */
+	if (EG(exception) && !nested) gene_db_recover(&link, 0, 1);
 }
 /* }}} */
 
@@ -1540,7 +1563,7 @@ PHP_METHOD(gene_db_sqlite, free)
 	if (pool && Z_TYPE_P(pool) == IS_OBJECT) {
 		gene_pool_return_pdo(gene_db_sqlite_ce, self, ZEND_STRL(GENE_DB_SQLITE_POOL), ZEND_STRL(GENE_DB_SQLITE_PDO));
 	} else {
-		/* [GENE_FIX:2026-08-19 N3] No-pool handle �� see Db\Mysql::free(). */
+		/* [GENE_FIX:2026-08-19 N3] No-pool handle — see Db\Mysql::free(). */
 		zval *pdo = gene_db_prop_get(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);
 		gene_db_tx_hygiene(pdo, "Db\\Sqlite handle freed");
 		gene_db_prop_set_null(gene_strip_obj(self), gene_db_sqlite_prop[GENE_DB_PROP_PDO]);

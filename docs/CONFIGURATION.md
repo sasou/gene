@@ -2,7 +2,7 @@
 
 本文整理 gene 扩展的全部 INI 配置项、含义与推荐最佳值。
 
-所有配置项均为 `PHP_INI_SYSTEM` 级别（只能在 `php.ini` 中设置，运行期不可修改）。
+除 `gene.json_secure`、`gene.db_strict_identifiers` 为 `PHP_INI_ALL`（可用 `ini_set()` 修改）外，配置项均为 `PHP_INI_SYSTEM` 级别（只能在 `php.ini` 中设置，运行期不可修改）。
 源码定义见 `src/gene.c` 的 `PHP_INI_BEGIN()` 段。
 
 ## 配置项总览
@@ -24,7 +24,7 @@
 | `gene.ctx_pool_max` | `256` | long | ctx 结构体池容量 |
 | `gene.ctx_pool_prewarm` | `0` | long | RINIT 自动预热数量（仅 Swoole） |
 | `gene.swoole_getcid_capi` | `1` | bool | 用 Swoole C-API 直接取协程 id（更快） |
-| `gene.cache_max_items` | `10000` | long | 业务缓存分区上限（`>0` 启用 LRU 淘汰，`0`=不限）；只淘汰 `Gene\Cache` 写入与 `rateLimit`/`lock` 键，框架元数据与 `Memory::set` 永不淘汰 |
+| `gene.cache_max_items` | `10000` | long | 业务缓存分区上限（`>0` 启用 LRU 淘汰，`0`=不限）；只淘汰 `Gene\Cache` 写入；`Memory::set`、`rateLimit`/`lock` 键与框架元数据不参与淘汰 |
 | `gene.cache_reserve` | `12800` | long | 进程缓存哈希表桶预留容量；Swoole `workerReady()` 冻结前按此值预扩展。必须大于 `cache_max_items`；`<=` 时自动矫正为 `max_items + max(64, max_items/4)` 并记 warning |
 | `gene.route_precompile` | `1` | bool | 路由预编译派发缓存（仅 Swoole；2026-11-04 起默认开启，`0` 回退慢路径） |
 | `gene.route_eval_compile` | `0` | bool | FPM/CLI（NTS）下把闭包路由、闭包/字符串钩子与错误处理器的派发程序写入 `{app_root}/Cache/Router/` 并经 opcache 执行，替代每请求 `eval`；需 opcache 已启用，否则、目录不可写或文件内容不符时自动回退 `eval`。代价：程序内 `__FILE__`/`__DIR__` 指向缓存文件，且不再继承 `Gene\Application` 类作用域（`self::`/`static::` 不可用） |
@@ -35,6 +35,9 @@
 | `gene.swoole_auto_cleanup` | `0` | bool | 协程 ctx 随协程结束自动归还（仅 Swoole，opt-in） |
 | `gene.cache_easy_ttl` | `0` | long | cache_easy 文件表 TTL 兜底秒数（0=禁用，惰性过期） |
 | `gene.slow_query_ms` | `0` | long | 慢查询阈值（毫秒，0=禁用）；超限 SQL 计入 `Monitor::stats()` 的 `db_slow_query_count` |
+| `gene.enable_execute` | `0` | bool | `1` 时才注册 `Gene\Execute`（可编译执行任意 PHP 源码），生产环境保持 `0` |
+| `gene.json_secure` | `1` | bool | `Response::json()` 默认附加 `JSON_HEX_TAG`、`JSON_HEX_AMP`；可运行期修改 |
+| `gene.db_strict_identifiers` | `0` | bool | `1` 时表名与投影只接受标识符、点路径（投影另允许逗号列表与 `*`）；可运行期修改 |
 | `gene.log_keep_open` | `0` | bool | Swoole 下复用 worker 自持的无缓冲日志流；FPM 保持逐条 `error_log(type=3)` |
 | `gene.log_reopen_interval` | `5` | 秒 | 常驻日志流检查 rename/copytruncate 并重开的间隔 |
 

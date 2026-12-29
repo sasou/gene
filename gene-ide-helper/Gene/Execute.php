@@ -6,6 +6,7 @@ namespace Gene;
  *
  * 该 API 会编译或执行调用方提供的 PHP 源码，只应处理可信代码，
  * 不得传入请求参数或其他外部输入。
+ * 默认不注册该类，需在 php.ini 设置 gene.enable_execute=1。
  *
  * @version 6.2.5
  */

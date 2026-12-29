@@ -1054,8 +1054,10 @@ int checkVersion(zval *oldVersion, zval *newVersion, zval *mode) {
 		if (zend_hash_num_elements(Z_ARRVAL_P(newVersion)) != zend_hash_num_elements(Z_ARRVAL_P(oldVersion))) {
 			return 0;
 		}
+		/* No version fields: nothing can invalidate the entry but its TTL.
+		 * Strict mode still refuses it. */
 		if (zend_hash_num_elements(Z_ARRVAL_P(newVersion)) == 0) {
-			return 0;
+			return mode == NULL || Z_TYPE_P(mode) != IS_TRUE;
 		}
 	}
 
@@ -1295,6 +1297,52 @@ PHP_METHOD(gene_cache, unsetLocalCached)
 }
 /* }}} */
 
+/* Reads keys from the hook into retval. keys[skip..] are version counters:
+ * missing ones are seeded with an atomic random increment, so the entry
+ * written by this request can hit next time. Returns true if any counter was
+ * missing; the caller must then recompute instead of trusting an old payload,
+ * even if a recreated counter happens to match. */
+static bool gene_cache_fetch_versions(zval *hook, zval *keys, uint32_t skip, zval *retval)
+{
+	zval store, *field;
+	uint32_t index = 0;
+	bool missing = false;
+
+	ZVAL_COPY(&store, hook);
+	gene_cache_get(&store, keys, retval);
+	if (EG(exception) || zend_hash_num_elements(Z_ARRVAL_P(keys)) <= skip) goto done;
+	if (Z_TYPE_P(retval) == IS_UNDEF || Z_TYPE_P(retval) == IS_FALSE || Z_TYPE_P(retval) == IS_NULL) {
+		array_init(retval);
+	}
+	if (Z_TYPE_P(retval) != IS_ARRAY || Z_TYPE(store) != IS_OBJECT ||
+			(!zend_hash_str_exists(&Z_OBJCE(store)->function_table, ZEND_STRL("incr")) && !Z_OBJCE(store)->__call)) {
+		goto done;
+	}
+	SEPARATE_ARRAY(retval);
+	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(keys), field) {
+		zval step, seeded, *current;
+		if (index++ < skip || Z_TYPE_P(field) != IS_STRING) continue;
+		current = zend_hash_find(Z_ARRVAL_P(retval), Z_STR_P(field));
+		if (current && Z_TYPE_P(current) != IS_NULL && Z_TYPE_P(current) != IS_FALSE) continue;
+		missing = true;
+		ZVAL_LONG(&step, php_mt_rand_range(1, 1073741823));
+		ZVAL_UNDEF(&seeded);
+		gene_cache_incr(&store, field, &step, &seeded);
+		if (EG(exception)) {
+			zval_ptr_dtor(&seeded);
+			break;
+		}
+		if (Z_TYPE(seeded) == IS_LONG || Z_TYPE(seeded) == IS_STRING) {
+			zend_hash_update(Z_ARRVAL_P(retval), Z_STR_P(field), &seeded);
+		} else {
+			zval_ptr_dtor(&seeded);
+		}
+	} ZEND_HASH_FOREACH_END();
+done:
+	zval_ptr_dtor(&store);
+	return missing;
+}
+
 /*
  * {{{ public gene_cache::cachedVersion($key)
  */
@@ -1329,43 +1377,7 @@ PHP_METHOD(gene_cache, cachedVersion)
 	gene_cache_key(sign, 0, obj, args, ttl, &key, (int)hash_mode);
  if (EG(exception)) RETURN_THROWS();
 	gene_cache_get_version_arr(versionSign, versionField, &cache_key, &key, (int)hash_mode);
-	zval store;
-	ZVAL_COPY(&store, hook);
-	hook = &store;
-	gene_cache_get(hook, &cache_key, &cache);
-	/* Seed missing counters before computing data. Never reuse the old payload
-	 * on this request, even if a recreated counter matches its old value. */
-	bool bootstrapped = false;
-	if (!EG(exception) && (Z_TYPE(cache) == IS_FALSE || Z_TYPE(cache) == IS_NULL)) {
-		array_init(&cache);
-	}
-	if (!EG(exception) && Z_TYPE(cache) == IS_ARRAY && Z_TYPE_P(hook) == IS_OBJECT &&
-			(zend_hash_str_exists(&Z_OBJCE_P(hook)->function_table, ZEND_STRL("incr")) ||
-			 Z_OBJCE_P(hook)->__call)) {
-		zval *field;
-		zend_ulong index;
-		SEPARATE_ARRAY(&cache);
-		ZEND_HASH_FOREACH_NUM_KEY_VAL(Z_ARRVAL(cache_key), index, field) {
-			if (!index) continue;
-			zval *current = zend_hash_find(Z_ARRVAL(cache), Z_STR_P(field));
-			if (current && Z_TYPE_P(current) != IS_NULL && Z_TYPE_P(current) != IS_FALSE) continue;
-			zval step, seeded;
-			ZVAL_LONG(&step, php_mt_rand_range(1, 1073741823));
-			ZVAL_UNDEF(&seeded);
-			bootstrapped = true;
-			gene_cache_incr(hook, field, &step, &seeded);
-			if (EG(exception)) {
-				zval_ptr_dtor(&seeded);
-				break;
-			}
-			if (Z_TYPE(seeded) == IS_LONG || Z_TYPE(seeded) == IS_STRING) {
-				zend_hash_update(Z_ARRVAL(cache), Z_STR_P(field), &seeded);
-			} else {
-				zval_ptr_dtor(&seeded);
-			}
-		} ZEND_HASH_FOREACH_END();
-	}
-	zval_ptr_dtor(&store);
+	bool bootstrapped = gene_cache_fetch_versions(hook, &cache_key, 1, &cache);
 	if (EG(exception)) {
 		zval_ptr_dtor(&cache);
 		zval_ptr_dtor(&cache_key);
@@ -1506,7 +1518,7 @@ PHP_METHOD(gene_cache, localCachedVersion)
 		zval_ptr_dtor(&cache_key);
 		RETURN_NULL();
 	}
-	gene_cache_get(hook, &cache_key, &cur_version);
+	bool bootstrapped = gene_cache_fetch_versions(hook, &cache_key, 0, &cur_version);
  if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(cache_key))) {
   zval_ptr_dtor(&cur_version);
   ZVAL_NULL(&cur_version);
@@ -1524,7 +1536,7 @@ PHP_METHOD(gene_cache, localCachedVersion)
 		cacheData = zend_hash_str_find(Z_ARRVAL(cache), ZEND_STRL("data"));
 		cacheVersion = zend_hash_str_find(Z_ARRVAL(cache), ZEND_STRL("version"));
 		/* [GENE_FIX:2026-08-23 P2-2] Half-written entry (no data) => miss. */
-		if (cacheData == NULL || cacheVersion == NULL || checkVersion(cacheVersion, &cur_version, mode) == 0) {
+		if (bootstrapped || cacheData == NULL || cacheVersion == NULL || checkVersion(cacheVersion, &cur_version, mode) == 0) {
 			zval data_new,cur_data;
 			gene_cache_fill(&key, obj, args, &cur_data, 0);
 			if (EG(exception)) {
@@ -1772,7 +1784,7 @@ PHP_METHOD(gene_cache, processCachedVersion)
 		zval_ptr_dtor(&cache_key);
 		RETURN_NULL();
 	}
-	gene_cache_get(hook, &cache_key, &cur_version);
+	bool bootstrapped = gene_cache_fetch_versions(hook, &cache_key, 0, &cur_version);
  if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(cache_key))) {
   zval_ptr_dtor(&cur_version);
   ZVAL_NULL(&cur_version);
@@ -1793,7 +1805,7 @@ PHP_METHOD(gene_cache, processCachedVersion)
 		/* [GENE_FIX:2026-08-23 P2-2] A half-written entry (version present,
 		 * data missing — e.g. produced by a write that bailed out mid-copy)
 		 * must fall through to the recompute branch. */
-		if (cacheData == NULL || cacheVersion == NULL || checkVersion(cacheVersion, &cur_version, mode) == 0) {
+		if (bootstrapped || cacheData == NULL || cacheVersion == NULL || checkVersion(cacheVersion, &cur_version, mode) == 0) {
 			zval data_new, cur_data;
 			gene_cache_fill(&key, obj, args, &cur_data, 0);
 			if (EG(exception)) {
@@ -2263,7 +2275,7 @@ PHP_METHOD(gene_cache, cachedVersionBatch)
 	} ZEND_HASH_FOREACH_END();
 
 	zval cache_result;
-	gene_cache_get(hook, &batch_keys, &cache_result);
+	bool bootstrapped = gene_cache_fetch_versions(hook, &batch_keys, zend_hash_num_elements(Z_ARRVAL(batch_keys)) - ver_count, &cache_result);
 	zval_ptr_dtor(&batch_keys);
 	if (EG(exception)) {
 		zval_ptr_dtor(&cache_result);
@@ -2302,7 +2314,7 @@ PHP_METHOD(gene_cache, cachedVersionBatch)
 			zval *cacheVersion = zend_hash_str_find(Z_ARRVAL_P(data_entry), ZEND_STRL("version"));
 			/* [GENE_FIX:2026-08-23 P2-2] Half-written entry (no data) => miss;
 			 * Z_TRY_ADDREF_P(NULL) would dereference NULL. */
-			if (cacheData && cacheVersion && checkVersion(cacheVersion, &cur_version, mode)) {
+			if (!bootstrapped && cacheData && cacheVersion && checkVersion(cacheVersion, &cur_version, mode)) {
 				Z_TRY_ADDREF_P(cacheData);
 				add_next_index_zval(return_value, cacheData);
 				zval_ptr_dtor(&data_keys[i]);
@@ -2421,7 +2433,7 @@ PHP_METHOD(gene_cache, localCachedVersionBatch)
 
 	gene_cache_get_version_arr(versionSign, versionField, &version_keys, NULL, (int)hash_mode);
 	zval cur_version;
-	gene_cache_get(hook, &version_keys, &cur_version);
+	bool bootstrapped = gene_cache_fetch_versions(hook, &version_keys, 0, &cur_version);
  if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(version_keys))) {
   zval_ptr_dtor(&cur_version);
   ZVAL_NULL(&cur_version);
@@ -2452,7 +2464,7 @@ PHP_METHOD(gene_cache, localCachedVersionBatch)
 			zval *cacheVersion = zend_hash_str_find(Z_ARRVAL_P(data_entry), ZEND_STRL("version"));
 			/* [GENE_FIX:2026-08-23 P2-2] Half-written entry (no data) => miss;
 			 * Z_TRY_ADDREF_P(NULL) would dereference NULL. */
-			if (cacheData && cacheVersion && checkVersion(cacheVersion, &cur_version, mode)) {
+			if (!bootstrapped && cacheData && cacheVersion && checkVersion(cacheVersion, &cur_version, mode)) {
 				Z_TRY_ADDREF_P(cacheData);
 				add_next_index_zval(return_value, cacheData);
 				zval_ptr_dtor(&data_keys[i]);
@@ -2558,7 +2570,7 @@ PHP_METHOD(gene_cache, processCachedVersionBatch)
 
 	gene_cache_get_version_arr(versionSign, versionField, &version_keys, NULL, (int)hash_mode);
 	zval cur_version;
-	gene_cache_get(hook, &version_keys, &cur_version);
+	bool bootstrapped = gene_cache_fetch_versions(hook, &version_keys, 0, &cur_version);
  if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(version_keys))) {
   zval_ptr_dtor(&cur_version);
   ZVAL_NULL(&cur_version);
@@ -2588,7 +2600,7 @@ PHP_METHOD(gene_cache, processCachedVersionBatch)
 			zval *cacheData = zend_hash_str_find(Z_ARRVAL_P(cached_val), ZEND_STRL("data"));
 			zval *cacheVersion = zend_hash_str_find(Z_ARRVAL_P(cached_val), ZEND_STRL("version"));
 			/* [GENE_FIX:2026-08-23 P2-2] Half-written entry (no data) => miss. */
-			if (cacheData && cacheVersion && checkVersion(cacheVersion, &cur_version, mode)) {
+			if (!bootstrapped && cacheData && cacheVersion && checkVersion(cacheVersion, &cur_version, mode)) {
 				zval local_val;
 				/* [GENE_FIX:2026-08-23 UAF-2] cached_local is request-owned or
 				 * borrowed-immutable; see processCachedVersion. */

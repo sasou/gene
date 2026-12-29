@@ -215,10 +215,12 @@ final class RedisPool
      *
      * 调用方已知连接已死（如命令执行期间断线），调用此方法仅递减计数，
      * 不执行 PING，避免额外网络开销。
+     * 同时借出多个连接时必须传入 $redis；省略时仅在恰好借出一个连接时生效。
      *
+     * @param \Redis|null $redis 由 get() 借出的连接对象
      * @return void
      */
-    public function remove(): void {}
+    public function remove(?\Redis $redis = null): void {}
 
     // -------------------------------------------------------------------------
 

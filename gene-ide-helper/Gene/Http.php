@@ -34,7 +34,9 @@ class Http
      *   sse?: callable,
      *   sse_forward?: bool,
      *   discard_body?: bool,
-     *   keep_alive?: bool
+     *   keep_alive?: bool,
+     *   follow?: bool,
+     *   max_redirects?: int
      * } $options
      *   query and urlencoded form use RFC3986 encoding. json, string body and
      *   file-less form are mutually exclusive. files + form is multipart;

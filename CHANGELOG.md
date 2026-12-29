@@ -2,6 +2,16 @@
 
 ## [6.2.12]
 
+### 🔧 V4 复核修正
+
+- **cache**：`localCachedVersion`、`processCachedVersion` 与三个 `*VersionBatch` 自动初始化缺失的版本键，不再在首次 `updateVersion` 前每次回源；空版本字段恢复命中（`$mode = true` 除外）。
+- **db**：断线恢复覆盖 `prepare` 阶段、写入与事务；写入不重放但句柄自动重连，事务结束前不更换连接，失效连接不归还连接池。`IN (...)`、子查询和常用聚合的 SELECT 可重试。
+- **db**：恢复 `in('id', [...])` 列名形式；修复四个驱动源码与 `lockForUpdate()`/`sharedLock()` 提示中的乱码。
+- **orm**：Query 写入 versionKeys 模型的提示改为只写日志，不再可能中断写入。
+- **redis**：断线重试覆盖常用只读命令。**http**：`follow`、`max_redirects` 不再报未知选项。
+- **PHP 8.6**：V4 新增代码改用 `GENE_INI_BOOL`，恢复可编译。
+- **测试**：新增 `V4RegressionTest.php`，V4 独立脚本接入 TestRunner。
+
 ### ⚡ 派发与上下文热路径（续 6.2.11）
 
 - **router**：`gene_dispatch_stopped()` 合并 `app_stopped`/`response_ended` 判定，PC 直派与闭包派发路径各检查点共用一次 `gene_request_ctx()`；`fn_cache` 写入改为 `zend_hash_add` + `ZVAL_STR` 共享键，去掉先 find 再 add 的重复探测与闭包多余 `TRY_ADDREF`。

@@ -831,7 +831,7 @@ $config->set('redis', [
 | unlock($key, $token) | Lua 比对后 DEL；token 不符返回 `false` |
 | release() | 连接池模式下提前归还连接；后续操作会按需重新借用 |
 | free() | 池模式等价 `release()`；直连模式释放连接 |
-| __call($method, $params) | 透传调用底层 Redis 对象任意命令，支持断线重连 |
+| __call($method, $params) | 透传调用底层 Redis 对象任意命令；断线后重连，仅常用只读命令自动重试，写命令抛出原异常 |
 
 ---
 

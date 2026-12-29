@@ -63,7 +63,28 @@ int gene_db_build_join_on(zval *self, zend_class_entry *ce, const char *join_pro
 int gene_db_build_arithmetic(zval *self, zend_class_entry *ce, const char *sql_prop, size_t sql_prop_len, const char *data_prop, size_t data_prop_len, zend_string *table, zend_string *column, double amount, zend_bool amount_is_long, zend_long amount_long, zend_bool increment, char oq, char cq);
 void makeWhere(char oq, char cq, smart_str *where_str, zval *where, zval *field_value);
 bool gene_db_batch_valid(zval *rows, zval **first);
-bool gene_db_retry_read(zval *pdo, const char *sql);
+bool gene_db_retry_read(const char *sql);
+bool gene_db_in_tx(zval *pdo);
+
+/* Where a driver handle keeps its connection and how to rebuild it. */
+typedef struct {
+	zend_class_entry *ce;
+	zval *self;
+	const char *pool_key;
+	size_t pool_len;
+	const char *pdo_key;
+	size_t pdo_len;
+	bool (*init)(zval *self, zval *config); /* 0 = connected */
+} gene_db_link;
+
+/* Call with an exception pending. Does nothing unless it is a lost
+ * connection, or end_tx is set and the finished transaction is still open
+ * (its rollback failed). The dead connection leaves its pool; outside a transaction
+ * the handle is reconnected. The pending exception is always kept. Returns
+ * true when the handle has a fresh connection. */
+bool gene_db_recover(gene_db_link *link, bool in_tx, bool end_tx);
+/* Reconnects a handle whose last gene_db_recover() could not connect. */
+bool gene_db_revive(gene_db_link *link);
 bool gene_db_in_fragment(smart_str *out, const char *s, size_t len, zval *fields, zval *params);
 bool checkPdoError(zend_object *ex);
 

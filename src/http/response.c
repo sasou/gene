@@ -653,7 +653,7 @@ PHP_METHOD(gene_response, data) {
 PHP_METHOD(gene_response, json) {
 	zval *data = NULL;
 	char *callback = NULL;
-	zend_bool secure = INI_BOOL("gene.json_secure");
+	zend_bool secure = GENE_INI_BOOL("gene.json_secure");
 	zend_long code = 256 | (secure ? 3 : 0); /* HEX_TAG | HEX_AMP */
     zend_long callback_len = 0;
     smart_str jbuf = {0};

@@ -536,12 +536,29 @@ PHP_METHOD(gene_redis, set) {
 	RETURN_NULL();
 }
 
+/* Commands without side effects: safe to repeat after a lost connection. */
+static bool gene_redis_is_read(const char *method, size_t len)
+{
+	static const char *const reads[] = {
+		"ttl", "pttl", "exists", "type", "strlen", "getrange", "getbit", "bitcount", "mget",
+		"hget", "hmget", "hgetall", "hexists", "hlen", "hkeys", "hvals", "hstrlen",
+		"lrange", "llen", "lindex",
+		"smembers", "sismember", "scard",
+		"zrange", "zrevrange", "zrangebyscore", "zrevrangebyscore", "zscore", "zcard", "zcount", "zrank", "zrevrank"
+	};
+	size_t i;
+	for (i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+		if (strlen(reads[i]) == len && !zend_binary_strcasecmp(method, len, reads[i], len)) return true;
+	}
+	return false;
+}
+
 /*
  * {{{ public gene_redis::__call($codeString)
  */
 PHP_METHOD(gene_redis, __call) {
 	zval *self = getThis(), *object = NULL, *params = NULL, ret;
-	zend_long methodlen;
+	size_t methodlen;
 	char *method;
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "sz", &method, &methodlen, &params) == FAILURE) {
 		RETURN_NULL();
@@ -552,9 +569,7 @@ PHP_METHOD(gene_redis, __call) {
 		gene_factory_call(object, method, methodlen, params, &ret);
 		if (EG(exception)) {
 			if (checkError(EG(exception))) {
-    if (!((methodlen == 3 && !zend_binary_strcasecmp(method, 3, "ttl", 3)) ||
-          (methodlen == 4 && !zend_binary_strcasecmp(method, 4, "hget", 4)) ||
-          (methodlen == 6 && !zend_binary_strcasecmp(method, 6, "exists", 6)))) {
+    if (!gene_redis_is_read(method, methodlen)) {
      if (!Z_ISUNDEF(ret)) zval_ptr_dtor(&ret);
      gene_redis_write_failed(self);
      RETURN_THROWS();
