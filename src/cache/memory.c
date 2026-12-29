@@ -644,9 +644,9 @@ zval *gene_memory_zval_local_copy(zval *dst, zval *source) /* {{{ */
  * bypass the freeze), so an application that uses Gene\Cache as an in-process
  * data cache grows RSS without bound — the worker never reclaims it.
  *
- * Fix: an opt-in cap, gene.cache_max_items (default 0 = unlimited / fully
- * backward-compatible). When > 0 we track ONLY the Gene\Cache business
- * partition (depth>0 writes) in a parallel ordered set GENE_G(cache_lru) and,
+ * gene.cache_max_items (0 = unlimited) applies only to explicit
+ * gene_memory_cache_set writes. Depth selects the partition, not eviction.
+ * We track those keys in a parallel ordered set GENE_G(cache_lru) and,
  * on each business write, evict the oldest tracked entries until the partition
  * is back within the cap. Framework metadata and plain userland Gene\Memory::set
  * entries are NEVER tracked and therefore NEVER evicted — routing/config can
@@ -1000,15 +1000,11 @@ static int gene_memory_zval_is_supported(zval *zv) {
 
 /** {{{ void gene_memory_set(char *keyString,int keyString_len,zval *zvalue, zend_long validity)
  */
-void gene_memory_set(char *keyString, size_t keyString_len, zval *zvalue,
-		zend_long validity) {
-	zval *copyval, ret;
-	zend_string *key;
-	/* [GENE_MEM:2026-06-19 M1] Only the Gene\Cache data layer (writes bracketed
-	 * with cache_layer_memory_write_depth>0) participates in the capped/evictable
-	 * business partition; routes/config/userland Memory::set are never tracked. */
-	int is_business = (GENE_G(cache_max_items) > 0
-		&& GENE_G(cache_layer_memory_write_depth) > 0);
+static void gene_memory_store(char *keyString, size_t keyString_len, zval *zvalue, zend_long validity, bool evictable) {
+ zval *copyval, ret;
+ zend_string *key;
+ bool is_business = evictable && GENE_G(cache_max_items) > 0;
+ bool pinned = !evictable && GENE_G(cache_layer_memory_write_depth) > 0;
 	if (zvalue) {
 		/* [GENE_FIX:2026-08-23 P2-1] Reject unsupported types at ANY depth,
 		 * BEFORE taking the write lock: the UAF-4 top-level-only check let
@@ -1048,6 +1044,7 @@ void gene_memory_set(char *keyString, size_t keyString_len, zval *zvalue,
 		gene_symtable_update(GENE_MEMORY_TABLE(), key, &ret);
 			/* key is now owned by the hash table; do not free here.
 			 * zend_string_release is a no-op for interned strings. */
+   if (pinned) gene_cache_lru_remove_nolock(keyString, keyString_len);
 			if (is_business) {
 				gene_cache_lru_touch_nolock(keyString, keyString_len);
 				gene_cache_lru_evict_nolock();
@@ -1056,12 +1053,19 @@ void gene_memory_set(char *keyString, size_t keyString_len, zval *zvalue,
 			return;
 		}
 		gene_memory_zval_edit_persistent(copyval, zvalue);
+  if (pinned) gene_cache_lru_remove_nolock(keyString, keyString_len);
 		if (is_business) {
 			gene_cache_lru_touch_nolock(keyString, keyString_len);
 			gene_cache_lru_evict_nolock();
 		}
 		GENE_CACHE_WRUNLOCK();
 	}
+}
+void gene_memory_set(char *key, size_t len, zval *value, zend_long ttl) {
+ gene_memory_store(key, len, value, ttl, false);
+}
+void gene_memory_cache_set(char *key, size_t len, zval *value, zend_long ttl) {
+ gene_memory_store(key, len, value, ttl, true);
 }
 /* }}} */
 
@@ -1270,22 +1274,18 @@ bool file_cache_easy_insert(const char *key, size_t len, const filenode *n) {
 	if (!zend_hash_str_exists(ht, key, len)) {
 		if (zend_hash_num_elements(ht) >= GENE_FILE_CACHE_EASY_MAX) {
 			uint32_t budget = GENE_FILE_CACHE_EASY_SWEEP;
-			HashPosition pos;
-			zend_hash_internal_pointer_reset_ex(ht, &pos);
-			while (budget-- > 0) {
-				zval *zv = zend_hash_get_current_data_ex(ht, &pos);
-				if (!zv) break;
-				if (((filenode *)Z_PTR_P(zv))->status == 0) {
-					zend_string *k = NULL;
-					zend_ulong idx;
-					zend_hash_get_current_key_ex(ht, &k, &idx, &pos);
-					zend_hash_move_forward_ex(ht, &pos);
-					if (k) zend_hash_del(ht, k);
-					GENE_G(cache_easy_evicted)++;
-				} else {
-					zend_hash_move_forward_ex(ht, &pos);
-				}
-			}
+   ZEND_TLS uint32_t cursor;
+   if (cursor >= ht->nNumUsed) cursor = 0;
+   while (budget-- && cursor < ht->nNumUsed) {
+    zend_string *k;
+    zend_ulong idx;
+    zval *zv;
+    uint32_t slot = cursor++;
+    if (gene_ht_slot(ht, slot, &k, &idx, &zv) && k && !((filenode *)Z_PTR_P(zv))->status) {
+     zend_hash_del(ht, k);
+     GENE_G(cache_easy_evicted)++;
+    }
+   }
 		}
 		if (zend_hash_num_elements(ht) < GENE_FILE_CACHE_EASY_MAX) {
 			ok = zend_hash_str_update_mem(ht, key, len, (void *)n, sizeof(filenode)) != NULL;
@@ -1817,8 +1817,7 @@ static zend_long gene_memory_adjust(const char *keyString, size_t keyString_len,
 		result = Z_LVAL_P(copyval);
 	}
 	if (*ok && GENE_G(cache_max_items) > 0) {
-		gene_cache_lru_touch_nolock(keyString, keyString_len);
-		gene_cache_lru_evict_nolock();
+  gene_cache_lru_remove_nolock(keyString, keyString_len);
 	}
 	GENE_CACHE_WRUNLOCK();
 	return result;
@@ -1929,9 +1928,7 @@ static zend_string *gene_memory_random_token(void) {
  * cache_business_dirty so reads reacquire the rwlock. A brand-new key whose
  * insert would grow the frozen bucket array is refused (see the resize
  * guard below) rather than allowed to resize/move arData out from under
- * lock-free readers. Note: if gene.cache_max_items > 0, keys written here
- * now also count against that same LRU-bounded business partition Cache
- * uses (only relevant when that ini is explicitly set).
+ * lock-free readers. Counters are never LRU victims.
  */
 PHP_METHOD(gene_memory, rateLimit) {
 	zend_string *keyString;
@@ -1985,8 +1982,7 @@ PHP_METHOD(gene_memory, rateLimit) {
 		}
 	}
 	if (allowed && GENE_G(cache_max_items) > 0) {
-		gene_cache_lru_touch_nolock(router_e, router_e_len);
-		gene_cache_lru_evict_nolock();
+  gene_cache_lru_remove_nolock(router_e, router_e_len);
 	}
 	GENE_CACHE_WRUNLOCK();
 	if (router_e_heap) efree(router_e);
@@ -2049,8 +2045,7 @@ PHP_METHOD(gene_memory, lock) {
 		gene_memory_expiry_tick_nolock();
 		ok = 1;
 		if (GENE_G(cache_max_items) > 0) {
-			gene_cache_lru_touch_nolock(router_e, router_e_len);
-			gene_cache_lru_evict_nolock();
+   gene_cache_lru_remove_nolock(router_e, router_e_len);
 		}
 	}
 	GENE_CACHE_WRUNLOCK();
@@ -2209,12 +2204,7 @@ PHP_METHOD(gene_memory, mset) {
 
 /*
  * {{{ public gene_memory::clean()
- * [GENE_FIX:2026-08-24 MEM-RW] Deliberately NOT bracketed/unblocked like the
- * other Memory writes above: this wipes the ENTIRE process-level cache,
- * including router/config/DI entries other code paths may be holding
- * unlocked borrowed pointers into. Unlike a single-key set/del/rateLimit,
- * there is no way to scope this to "just my business keys", so it stays
- * refused after workerReady() in Swoole.
+ * Allowed after freeze; clears only the business partition under lock.
  */
 PHP_METHOD(gene_memory, clean) {
 	GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
@@ -2236,9 +2226,7 @@ PHP_METHOD(gene_memory, clean) {
 		pefree(GENE_G(business_cache_expiry), 1);
 		GENE_G(business_cache_expiry) = NULL;
 	}
-	/* [GENE_MEM:2026-06-19 M1] clean() wipes the whole persistent cache, so the
-	 * LRU tracking set's keys now point at freed entries — drop it too. It will
-	 * be lazily re-created on the next business write. */
+ /* Drop tracking for the cleared business partition. */
 	gene_cache_lru_destroy();
 	gene_memory_init();
 	GENE_CACHE_WRUNLOCK();

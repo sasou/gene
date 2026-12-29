@@ -122,7 +122,7 @@ char *gene_strtoupper(char *str) {
 char *gene_strtolower(char *str) {
 	char *orign = str;
 	while (*str != '\0') {
-		*str = tolower(*str);
+		*str = (char)tolower((unsigned char)*str);
 		str++;
 	}
 	return orign;
@@ -147,7 +147,7 @@ char *firstToUpper(char *str) {
 char *firstToLower(char *str) {
 	char *orign = str;
 	if (*str != '\0') {
-		*str = tolower(*str);
+		*str = (char)tolower((unsigned char)*str);
 	}
 	return orign;
 }
@@ -290,54 +290,6 @@ void trim(char* s, const char c) {
 		}
 	}
 	*t = 0;
-}
-/* }}} */
-
-/*
- * {{{ replace(char originalString[], char key[], char swap[], size_t buf_size)
- * [GENE_AUDIT:2026-03-25] Added buf_size parameter to prevent heap buffer overflow
- * when swap is longer than key and result exceeds originalString's allocation.
- * If buf_size is 0, legacy behavior (no bounds check) is used for backward compat.
- */
-void replace(char originalString[], char key[], char swap[], size_t buf_size) {
-	size_t lengthOfOriginalString, lengthOfKey, lengthOfSwap, i, j, flag;
-	char *tmp = NULL;
-	size_t tmp_size = 0;
-
-	lengthOfOriginalString = strlen(originalString);
-	lengthOfKey = strlen(key);
-	lengthOfSwap = strlen(swap);
-
-	if (lengthOfKey == 0) return;
-
-	for (i = 0; i <= lengthOfOriginalString - lengthOfKey; i++) {
-		flag = 1;
-		for (j = 0; j < lengthOfKey; j++) {
-			if (originalString[i + j] != key[j]) {
-				flag = 0;
-				break;
-			}
-		}
-		if (flag) {
-			size_t new_len = lengthOfOriginalString - lengthOfKey + lengthOfSwap;
-			if (buf_size > 0 && new_len + 1 > buf_size) {
-				if (tmp) efree(tmp);
-				return;
-			}
-			if (new_len + 1 > tmp_size) {
-				tmp_size = new_len + 1;
-				if (tmp) efree(tmp);
-				tmp = (char *) emalloc(tmp_size);
-			}
-			memcpy(tmp, originalString, i);
-			memcpy(tmp + i, swap, lengthOfSwap);
-			memcpy(tmp + i + lengthOfSwap, originalString + i + lengthOfKey, lengthOfOriginalString - i - lengthOfKey + 1);
-			memcpy(originalString, tmp, new_len + 1);
-			i += lengthOfSwap - 1;
-			lengthOfOriginalString = new_len;
-		}
-	}
-	if (tmp) efree(tmp);
 }
 /* }}} */
 
@@ -788,8 +740,12 @@ void gene_unserialize(zval *value, zval *retval) /*{{{*/
 {
 	GENE_CG_FN_DECL(fn);
 	fn = GENE_CG_FN_LOOKUP(fn, "unserialize");
-	zval params[] = { *value };
-	zend_call_known_function(fn, NULL, NULL, retval, 1, params, NULL);
+ zval params[2];
+ ZVAL_COPY_VALUE(&params[0], value);
+ array_init(&params[1]);
+ add_assoc_bool(&params[1], "allowed_classes", 0);
+ zend_call_known_function(fn, NULL, NULL, retval, 2, params, NULL);
+ zval_ptr_dtor(&params[1]);
 }/*}}}*/
 
 void gene_igbinary_serialize(zval *value, zval *retval) /*{{{*/
@@ -1525,43 +1481,34 @@ int serialize(zval *arr, zval *string, zval *serializer_handler) {
 		zval_ptr_dtor(string);
 		return 0;
 	}
-	return 1;
+ zend_string *framed = strpprintf(0, "GENE4:" ZEND_LONG_FMT ":", type);
+ size_t off = ZSTR_LEN(framed);
+ framed = zend_string_extend(framed, off + Z_STRLEN_P(string), 0);
+ memcpy(ZSTR_VAL(framed)+off, Z_STRVAL_P(string), Z_STRLEN_P(string)+1);
+ zval_ptr_dtor(string);
+ ZVAL_STR(string, framed);
+ return 1;
 }
 
 
 int unserialize(zval *string, zval *arr, zval *serializer_handler) {
-	zval assoc;
-	if (Z_TYPE_P(string) == IS_STRING) {
-		zend_long type = Z_LVAL_P(serializer_handler);
-		switch(type) {
-		case 1:
-			if(is_json(string) == 0) {
-				return 0;
-			}
-			ZVAL_BOOL(&assoc, 1);
-			gene_json_decode(string, &assoc, arr);
-			zval_ptr_dtor(&assoc);
-			break;
-		case 2:
-			if(is_igbinary(string) == 0) {
-				return 0;
-			}
-			gene_igbinary_unserialize(string, arr);
-			break;
-		default:
-			if(is_serialize(string) == 0) {
-				return 0;
-			}
-			gene_unserialize(string, arr);
-			break;
-		}
-		if (Z_TYPE_P(arr) == IS_NULL) {
-			zval_ptr_dtor(arr);
-			return 0;
-		}
-		return 1;
-	}
-	return 0;
+ zval assoc, body;
+ if (Z_TYPE_P(string) != IS_STRING || Z_TYPE_P(serializer_handler) != IS_LONG || Z_LVAL_P(serializer_handler) <= 0) return 0;
+ zend_long type = Z_LVAL_P(serializer_handler);
+ zend_string *prefix = strpprintf(0, "GENE4:" ZEND_LONG_FMT ":", type);
+ size_t off = ZSTR_LEN(prefix);
+ bool framed = Z_STRLEN_P(string) > off && !memcmp(Z_STRVAL_P(string), ZSTR_VAL(prefix), off);
+ zend_string_release(prefix);
+ if (!framed) return 0;
+ ZVAL_STRINGL(&body, Z_STRVAL_P(string)+off, Z_STRLEN_P(string)-off);
+ ZVAL_UNDEF(arr);
+ if (type == 1) {
+  ZVAL_TRUE(&assoc);
+  gene_json_decode(&body, &assoc, arr);
+ } else if (type == 2) gene_igbinary_unserialize(&body, arr);
+ else gene_unserialize(&body, arr);
+ zval_ptr_dtor(&body);
+ return !Z_ISUNDEF_P(arr);
 }
 
 /*

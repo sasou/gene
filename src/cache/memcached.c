@@ -401,7 +401,7 @@ PHP_METHOD(gene_memcached, get) {
 		RETURN_NULL();
 	}
 	object = zend_read_property(gene_memcached_ce, gene_strip_obj(self), ZEND_STRL(GENE_MEM_OBJ), 1, NULL);
-	if (object) {
+ if (object && Z_TYPE_P(object) == IS_OBJECT) {
 		zval ret;
 		memcached_get(object, key, &ret);
 
@@ -410,20 +410,16 @@ PHP_METHOD(gene_memcached, get) {
 			if (Z_TYPE_P(key) == IS_ARRAY) {
 				zval arr;
 				zval *element;
-				array_init(&arr);
-				zend_string *hash_key = NULL;
-				int i = 0;
-				ZEND_HASH_FOREACH_STR_KEY_VAL_IND(Z_ARRVAL(ret), hash_key, element) {
-					zval tmp;
-					ZVAL_UNDEF(&tmp);
-					if (unserialize(element, &tmp, serializer_handler)) {
-						add_assoc_zval_ex(&arr, ZSTR_VAL(hash_key), ZSTR_LEN(hash_key), &tmp);
-					} else {
-						Z_TRY_ADDREF_P(element);
-						add_assoc_zval_ex(&arr, ZSTR_VAL(hash_key), ZSTR_LEN(hash_key), element);
-					}
-					i = i + 1;
-				}ZEND_HASH_FOREACH_END();
+    if (Z_TYPE(ret) != IS_ARRAY) { zval_ptr_dtor(&ret); RETURN_FALSE; }
+    array_init(&arr);
+    zend_string *hash_key;
+    zend_ulong index;
+    ZEND_HASH_FOREACH_KEY_VAL_IND(Z_ARRVAL(ret), index, hash_key, element) {
+     zval tmp;
+     if (!unserialize(element, &tmp, serializer_handler)) ZVAL_COPY(&tmp, element);
+     if (hash_key) zend_hash_update(Z_ARRVAL(arr), hash_key, &tmp);
+     else zend_hash_index_update(Z_ARRVAL(arr), index, &tmp);
+    } ZEND_HASH_FOREACH_END();
 				zval_ptr_dtor(&ret);
 				RETURN_ZVAL(&arr, 1, 1);
 			} else {
@@ -453,14 +449,16 @@ PHP_METHOD(gene_memcached, set)
 
 	if (ttl == NULL) {
 		config =  zend_read_property(gene_memcached_ce, gene_strip_obj(self), ZEND_STRL(GENE_MEM_CONFIG), 1, NULL);
-		ttl = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("ttl"));
+		if (config && Z_TYPE_P(config) == IS_ARRAY) {
+			ttl = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("ttl"));
+		}
 	}
 
 	object = zend_read_property(gene_memcached_ce, gene_strip_obj(self), ZEND_STRL(GENE_MEM_OBJ), 1, NULL);
-	if (object) {
-		if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT) {
+ if (object && Z_TYPE_P(object) == IS_OBJECT) {
+  if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT || (Z_TYPE_P(value) == IS_STRING && Z_STRLEN_P(value) >= 6 && !memcmp(Z_STRVAL_P(value), "GENE4:", 6))) {
 			serializer_handler = zend_read_property(gene_memcached_ce, gene_strip_obj(self), ZEND_STRL(GENE_MEM_SERIALIZE), 1, NULL);
-			if(serializer_handler && Z_LVAL_P(serializer_handler) > 0) {
+   if (serializer_handler && Z_TYPE_P(serializer_handler) == IS_LONG && Z_LVAL_P(serializer_handler) > 0) {
 				zval ret_string;
 				if (serialize(value, &ret_string, serializer_handler)) {
 					gene_memcached_set(object, key, &ret_string, ttl, return_value);

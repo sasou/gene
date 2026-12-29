@@ -9,6 +9,8 @@
 #ifndef GENE_ORM_H
 #define GENE_ORM_H
 
+#include "zend_smart_str.h"
+
 #define GENE_ORM_ATTRS "attributes"
 #define GENE_ORM_EXISTS "exists"
 #define GENE_ORM_TABLE "table"
@@ -78,6 +80,7 @@ int gene_orm_meta_load(zend_class_entry *ce, gene_orm_meta_t *meta);
 void gene_orm_meta_release(gene_orm_meta_t *meta);
 int gene_orm_get_db(zend_string *connection, zval *out);
 void gene_orm_db_reset(zval *db);
+void gene_orm_append_pk(smart_str *buf, zval *db, zend_string *pk);
 int gene_orm_db_kind(zval *db);
 int gene_orm_db_call(zval *db, const char *method, uint32_t argc, zval *argv, zval *retval);
 int gene_orm_db_select(zval *db, zend_string *table, zval *fields);

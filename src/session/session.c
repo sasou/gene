@@ -22,6 +22,11 @@
 #include "main/SAPI.h"
 #include "ext/session/php_session.h"
 #include "ext/standard/md5.h"
+#if PHP_VERSION_ID >= 80200
+#include "ext/random/php_random.h"
+#else
+#include "ext/standard/php_random.h"
+#endif
 #include "zend_exceptions.h"
 #include "zend_smart_str.h"
 #include <time.h>
@@ -471,49 +476,15 @@ ZEND_END_ARG_INFO()
 	return out;
  }
 
-/* hash_mode: 0=MD5 (default), 1=fast FNV-1a, 2=xxHash64, 3=FarmHash64, 4=MurmurHash3, 5=TurboHash32 */
- static void gene_session_generate_cookie_id(zval *retval, int hash_mode)
- {
-	char seed[96];
-	size_t seed_len;
-	struct timeval tv;
-
-	gettimeofday(&tv, NULL);
-	seed_len = (size_t)snprintf(seed, sizeof(seed), "%ld:%ld:%p:%u", (long)tv.tv_sec, (long)tv.tv_usec, (void *)EG(current_execute_data), (unsigned int)gene_getpid());
-	if (seed_len >= sizeof(seed)) {
-		seed_len = sizeof(seed) - 1;
-	}
-	
-	switch (hash_mode) {
-	case 1:
-		gene_hash_fast_buf(seed, seed_len, retval);
-		break;
-	case 2:
-		gene_hash_xxhash64_buf(seed, seed_len, retval);
-		break;
-	case 3:
-		gene_hash_farmhash64_buf(seed, seed_len, retval);
-		break;
-	case 4:
-		gene_hash_murmur3_32_buf(seed, seed_len, retval);
-		break;
-	case 5:
-		gene_hash_turbo_hash32_buf(seed, seed_len, retval);
-		break;
-	default: {
-		PHP_MD5_CTX ctx;
-		unsigned char digest[16];
-		PHP_MD5Init(&ctx);
-		PHP_MD5Update(&ctx, (unsigned char *)seed, seed_len);
-		PHP_MD5Final(digest, &ctx);
-		zend_string *out = zend_string_alloc(32, 0);
-		make_digest_ex(ZSTR_VAL(out), digest, 16);
-		ZSTR_VAL(out)[32] = '\0';
-		ZVAL_STR(retval, out);
-		break;
-	}
-	}
- }
+static zend_string *gene_session_generate_cookie_id(void)
+{
+	unsigned char bytes[32];
+	if (php_random_bytes_throw(bytes, sizeof(bytes)) == FAILURE) return NULL;
+	zend_string *id = zend_string_alloc(sizeof(bytes) * 2, 0);
+	make_digest_ex(ZSTR_VAL(id), bytes, sizeof(bytes));
+	ZSTR_VAL(id)[ZSTR_LEN(id)] = 0;
+	return id;
+}
 
  static zend_long gene_session_now(void)
  {
@@ -805,25 +776,24 @@ void gene_set_cookie(zval *self, zval *name, zval *value, zval *time) /*{{{*/
 }/*}}}*/
 
 
-/** {{{ void gene_init_ssid(zval *obj)
+/** {{{ void gene_update_ssid(zval *obj)
  */
+void gene_update_ssid(zval *obj) {
+	zend_string *id = gene_session_generate_cookie_id();
+	if (!id) return;
+	gene_session_update_ids(obj, id);
+	zend_string_release(id);
+	gene_session_mark_new(obj, 1);
+}
+
 void gene_init_ssid(zval *obj) {
 	zval *cookie_id = NULL;
 	zval *name = zend_read_property(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_NAME), 1, NULL);
-	zval *hash_mode_zv = zend_read_property(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_HASH_MODE), 1, NULL);
-	zend_long hash_mode = 0;
-	if (hash_mode_zv && Z_TYPE_P(hash_mode_zv) == IS_LONG) {
-		hash_mode = Z_LVAL_P(hash_mode_zv);
-	}
 
 	/* [GENE_FIX:2026-04-27] Defensive type check: user code may have unset
 	 * or overwritten the name property with a non-string before construct. */
 	if (!name || Z_TYPE_P(name) != IS_STRING || Z_STRLEN_P(name) == 0) {
-		zval hash_val;
-		gene_session_generate_cookie_id(&hash_val, (int)hash_mode);
-		gene_session_update_ids(obj, Z_STR(hash_val));
-		zval_ptr_dtor(&hash_val);
-		gene_session_mark_new(obj, 1);
+		gene_update_ssid(obj);
 		return;
 	}
 
@@ -835,36 +805,11 @@ void gene_init_ssid(zval *obj) {
 			zend_string_release(filtered);
 			gene_session_mark_new(obj, 0);
 		} else {
-			zval hash_val;
-			gene_session_generate_cookie_id(&hash_val, (int)hash_mode);
-			gene_session_update_ids(obj, Z_STR(hash_val));
-			zval_ptr_dtor(&hash_val);
-			gene_session_mark_new(obj, 1);
+			gene_update_ssid(obj);
 		}
 	} else {
-		zval hash_val;
-		gene_session_generate_cookie_id(&hash_val, (int)hash_mode);
-		gene_session_update_ids(obj, Z_STR(hash_val));
-		zval_ptr_dtor(&hash_val);
-		gene_session_mark_new(obj, 1);
+		gene_update_ssid(obj);
 	}
-}
-/* }}} */
-
-/** {{{ void gene_update_ssid(zval *obj)
- */
-void gene_update_ssid(zval *obj) {
-	zval *hash_mode_zv = zend_read_property(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_HASH_MODE), 1, NULL);
-	zend_long hash_mode = 0;
-	if (hash_mode_zv && Z_TYPE_P(hash_mode_zv) == IS_LONG) {
-		hash_mode = Z_LVAL_P(hash_mode_zv);
-	}
-	
-	zval hash_val;
-	gene_session_generate_cookie_id(&hash_val, (int)hash_mode);
-	gene_session_update_ids(obj, Z_STR(hash_val));
-	zval_ptr_dtor(&hash_val);
-	gene_session_mark_new(obj, 1);
 }
 /* }}} */
 
@@ -882,6 +827,9 @@ void gene_data_load(zval *obj) { /*{{{*/
 			if (Z_TYPE(ret) == IS_ARRAY) {
 				zend_update_property(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_DATA), &ret);
 			} else {
+				if (!EG(exception) && !gene_session_is_new(obj)) {
+					gene_update_ssid(obj);
+				}
 				zval karr;
 				array_init(&karr);
 				zend_update_property(gene_session_ce, gene_strip_obj(obj), ZEND_STRL(GENE_SESSION_DATA), &karr);
@@ -1448,8 +1396,7 @@ PHP_METHOD(gene_session, regenerateId) {
 	zval *self = getThis();
 	zend_bool delete_old = 1;
 	zend_string *old_id = NULL;
-	zval *session_id, *hash_mode_zv;
-	zend_long hash_mode = 0;
+	zval *session_id;
 	zval hash_val;
 
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "|b", &delete_old) == FAILURE) {
@@ -1460,13 +1407,11 @@ PHP_METHOD(gene_session, regenerateId) {
 	if (!session_id || Z_TYPE_P(session_id) != IS_STRING) {
 		RETURN_FALSE;
 	}
+	zend_string *fresh = gene_session_generate_cookie_id();
+	if (!fresh) RETURN_THROWS();
+	ZVAL_STR(&hash_val, fresh);
 	old_id = zend_string_copy(Z_STR_P(session_id));
 
-	hash_mode_zv = zend_read_property(gene_session_ce, gene_strip_obj(self), ZEND_STRL(GENE_SESSION_HASH_MODE), 1, NULL);
-	if (hash_mode_zv && Z_TYPE_P(hash_mode_zv) == IS_LONG) {
-		hash_mode = Z_LVAL_P(hash_mode_zv);
-	}
-	gene_session_generate_cookie_id(&hash_val, (int)hash_mode);
 
 	if (delete_old) {
 		zval *hook = gene_session_get_handler(self);

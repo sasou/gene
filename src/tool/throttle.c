@@ -61,6 +61,7 @@ ZEND_BEGIN_ARG_INFO_EX(gene_throttle_attempt_arginfo, 0, 0, 3)
 	ZEND_ARG_INFO(0, key)
 	ZEND_ARG_INFO(0, max)
 	ZEND_ARG_INFO(0, ttl)
+	ZEND_ARG_INFO(0, fail_closed)
 ZEND_END_ARG_INFO()
 
 ZEND_BEGIN_ARG_INFO_EX(gene_throttle_basic_arginfo, 0, 0, 2)
@@ -249,8 +250,9 @@ PHP_METHOD(gene_throttle, attempt) {
 	zval *store;
 	zend_string *key;
 	zend_long max, ttl = 3600;
+	zend_bool fail_closed = 0;
 	zend_long n;
-	if (zend_parse_parameters(ZEND_NUM_ARGS(), "oSl|l", &store, &key, &max, &ttl) == FAILURE) {
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "oSl|lb", &store, &key, &max, &ttl, &fail_closed) == FAILURE) {
 		return;
 	}
 	if (max < 1) {
@@ -258,7 +260,7 @@ PHP_METHOD(gene_throttle, attempt) {
 	}
 	n = gene_throttle_hit(store, key, ttl < 1 ? 3600 : ttl);
 	if (n < 0) {
-		RETURN_TRUE; /* fail-open: store outage must not lock everyone out */
+		RETURN_BOOL(!fail_closed);
 	}
 	RETURN_BOOL(n <= max);
 }

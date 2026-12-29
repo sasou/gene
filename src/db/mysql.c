@@ -41,7 +41,7 @@ zend_class_entry * gene_db_mysql_ce;
  * MINIT and indexed by gene_db_prop_id. */
 static uint32_t gene_db_mysql_prop[GENE_DB_PROP_N];
 
-/* [GENE_PERF:2026-04-26] Build a property¡¯s SQL fragment via strpprintf (which
+/* [GENE_PERF:2026-04-26] Build a propertyï¿½ï¿½s SQL fragment via strpprintf (which
  * returns a zend_string* directly) and write it to the property with
  * zend_update_property_str (which only addrefs). Saves the extra strdup that
  * the previous spprintf + zend_update_property_string + efree pattern incurred
@@ -301,7 +301,7 @@ bool mysqlInitPdo (zval * self, zval *config) {
 	/* In Swoole/coroutine mode, do NOT use PDO::ATTR_PERSISTENT.
 	 * PHP persistent connections live in the process-global EG(persistent_list);
 	 * when two coroutines create PDO with the same DSN + ATTR_PERSISTENT, PHP
-	 * returns the SAME underlying TCP socket ¡ª Swoole then throws
+	 * returns the SAME underlying TCP socket ï¿½ï¿½ Swoole then throws
 	 * "Socket has already been bound to another coroutine".
 	 * Each coroutine already gets its own Gene\Db\Mysql via per-coroutine di_regs,
 	 * so each creates a private non-persistent connection that is fully isolated.
@@ -378,7 +378,10 @@ bool gene_mysql_pdo_execute (zval *self, zval *statement)
 		markStart(&db_start, &db_mysql_memory_start);
 	}
 
-	gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
+	if (!sql.s) { ZVAL_NULL(statement); zend_value_error("Expected a SQL statement"); return 0; }
+    bool retry_read = gene_db_retry_read(pdo_object, ZSTR_VAL(sql.s));
+    if (EG(exception)) { ZVAL_NULL(statement); smart_str_free(&sql); return 0; }
+    gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
 	if (Z_TYPE_P(statement) == IS_OBJECT) {
 		params = gene_db_prop_get(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA]);
 		//execute
@@ -386,17 +389,23 @@ bool gene_mysql_pdo_execute (zval *self, zval *statement)
 		gene_pdo_statement_execute(statement, params, &retval);
 
     	if (EG(exception)) {
-    		if (checkPdoError(EG(exception))) {
+            if (retry_read && checkPdoError(EG(exception))) {
     			zend_clear_exception();
     			/* If using pool, notify that the broken connection is lost */
     			gene_pool_notify_remove(gene_db_mysql_ce, self, ZEND_STRL(GENE_DB_MYSQL_POOL));
-    			mysqlInitPdo (self, NULL);
+                if (mysqlInitPdo(self, NULL) != 0 || EG(exception)) {
+                    if (!EG(exception)) zend_throw_exception_ex(NULL, 0, "PDO reconnect failed");
+                    zval_ptr_dtor(&retval);
+                    smart_str_free(&sql);
+                    return 0;
+                }
     			pdo_object = gene_db_prop_get(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_PDO]);
     			/* Free old PDOStatement before re-prepare to prevent leak */
     			zval_ptr_dtor(statement);
     			gene_pdo_prepare(pdo_object, ZSTR_VAL(sql.s), statement);
     			zval_ptr_dtor(&retval);
-    			gene_pdo_statement_execute(statement, params, &retval);
+                ZVAL_NULL(&retval);
+                if (!EG(exception) && Z_TYPE_P(statement) == IS_OBJECT) gene_pdo_statement_execute(statement, params, &retval);
     		}
     	}
 		if (!GENE_G(run_environment)) {
@@ -672,6 +681,7 @@ PHP_METHOD(gene_db_mysql, upsert)
  */
 PHP_METHOD(gene_db_mysql, batchInsert)
 {
+	zval *first = NULL;
 	zval *self = getThis(),*fields = NULL, *row = NULL;
 	char *table = NULL;
 	size_t table_len;// @suppress("Type cannot be resolved")
@@ -681,7 +691,11 @@ PHP_METHOD(gene_db_mysql, batchInsert)
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "s|z", &table, &table_len, &fields) == FAILURE) {
 		return;
 	}
-	mysql_reset_sql_params(self);
+	if (!gene_db_batch_valid(fields, &first)) {
+        zend_value_error("batchInsert requires nonempty rows with matching keys");
+        return;
+    }
+    mysql_reset_sql_params(self);
 	ZVAL_NULL(&field_value);
 	smart_str_appends(&field_str, "");
 	smart_str_appends(&value_str, "");
@@ -689,7 +703,7 @@ PHP_METHOD(gene_db_mysql, batchInsert)
     	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields), row) {
         	if (pre) {
         		smart_str_appends(&value_str, ",");
-        		gene_insert_field_value_batch_other (row, &value_str, &field_value);
+                gene_insert_field_value_batch_other (first, row, &value_str, &field_value);
         	} else {
         		gene_insert_field_value_batch (row, &field_str, &value_str, &field_value, '`', '`');
         		pre = 1;
@@ -788,10 +802,10 @@ PHP_METHOD(gene_db_mysql, where)
 	case IS_ARRAY:
         data = gene_db_prop_get(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA]);
         if (Z_TYPE_P(data) == IS_ARRAY) {
-            makeWhere(self, &where_str, where, data);
+            makeWhere('`', '`', &where_str, where, data);
         } else {
             array_init_size(&params, Z_TYPE_P(where) == IS_ARRAY ? zend_hash_num_elements(Z_ARRVAL_P(where)) : 0);
-            makeWhere(self, &where_str, where, &params);
+            makeWhere('`', '`', &where_str, where, &params);
             gene_db_prop_set(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA], &params);
             zval_ptr_dtor(&params);
         }
@@ -861,92 +875,22 @@ PHP_METHOD(gene_db_mysql, where)
  */
 PHP_METHOD(gene_db_mysql, in)
 {
-	zval *self = getThis(), *fields = NULL, *data = NULL, *value = NULL;
-	char *in = NULL, *seg = NULL, *ptr = NULL, *in_tmp = NULL;
-	size_t in_len;// @suppress("Type cannot be resolved")
-	zval params;
-	smart_str where_str = {0},value_str = {0};
-	bool pre = 0;
-	if (zend_parse_parameters(ZEND_NUM_ARGS(), "s|z", &in, &in_len, &fields) == FAILURE) {
-		return;
-	}
-
-	mysql_init_where(self, &where_str);
-
-	if (in_len) {
-		if (ZSTR_LEN(where_str.s) == 0) {
-			smart_str_appends(&where_str, " WHERE ");
-		}
-		/* [GENE_PERF:2026-04-26] estrndup is a direct memcpy; spprintf("%s",in)
-		 * went through smart_string formatting machinery for no benefit. */
-		in_tmp = estrndup(in, in_len);
-	}
-    if (fields) {
-    	data = gene_db_prop_get(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA]);
-    	switch(Z_TYPE_P(fields)) {
-    	case IS_ARRAY:
-    		ReplaceStr(in_tmp, in_len + 1, "in(?)", "$");
-    		seg = php_strtok_r(in_tmp, "$", &ptr);
-    		if (seg) {
-    			smart_str_appends(&where_str, seg);
-    		}
-    		if (Z_TYPE_P(data) == IS_ARRAY) {
-    			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields), value) {
-    				if (pre) {
-    					smart_str_appends(&value_str, ",?");
-    				} else {
-    					smart_str_appends(&value_str, " in(?");
-    					pre = 1;
-    				}
-    				add_next_index_zval(data, value);
-    				Z_TRY_ADDREF_P(value);
-    			} ZEND_HASH_FOREACH_END();
-    		} else {
-    			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields), value) {
-    				if (pre) {
-    					smart_str_appends(&value_str, ",?");
-    				} else {
-    					smart_str_appends(&value_str, " in(?");
-    					pre = 1;
-    				}
-    			} ZEND_HASH_FOREACH_END();
-    			gene_db_prop_set(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA], fields);
-    		}
-    		smart_str_appends(&value_str, ")");
-    		smart_str_0(&value_str);
-    		smart_str_appends(&where_str, ZSTR_VAL(value_str.s));
-    		smart_str_free(&value_str);
-    		if (ptr) {
-    			smart_str_appends(&where_str, ptr);
-    		}
-    		break;
-    	case IS_STRING:
-    	case IS_LONG:
-    	case IS_DOUBLE:
-    	case IS_FALSE:
-    	case IS_TRUE:
-    	case IS_NULL:
-    		smart_str_appends(&where_str, in_tmp);
-    		if (Z_TYPE_P(data) == IS_ARRAY) {
-    			add_next_index_zval(data, fields);
-    			Z_TRY_ADDREF_P(fields);
-    		} else {
-            	array_init(&params);
-            	add_next_index_zval(&params, fields);
-            	Z_TRY_ADDREF_P(fields);
-            	gene_db_prop_set(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA], &params);
-            	zval_ptr_dtor(&params);
-    		}
-    		break;
-    	default:
-    		php_error_docref(NULL, E_ERROR, "Parameter error.");
-    		break;
-    	}
+    zval *self = getThis(), *fields = NULL, *data, params;
+    char *in;
+    size_t in_len;
+    smart_str where_str = {0};
+    if (zend_parse_parameters(ZEND_NUM_ARGS(), "s|z", &in, &in_len, &fields) == FAILURE) return;
+    mysql_init_where(self, &where_str);
+    data = gene_db_prop_get(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA]);
+    if (Z_TYPE_P(data) == IS_ARRAY) { ZVAL_COPY(&params, data); SEPARATE_ARRAY(&params); }
+    else { array_init(&params); }
+    if (!gene_db_in_fragment(&where_str, in, in_len, fields, &params)) {
+        smart_str_free(&where_str);
+        zval_ptr_dtor(&params);
+        return;
     }
-
-    if (in_len) {
-    	efree(in_tmp);
-    }
+    gene_db_prop_set(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_DATA], &params);
+    zval_ptr_dtor(&params);
     smart_str_0(&where_str);
     gene_db_prop_set_str(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_WHERE], where_str.s);
     smart_str_free(&where_str);
@@ -1025,7 +969,7 @@ PHP_METHOD(gene_db_mysql, execute)
 }
 /* }}} */
 
-/* [GENE_FEATURE:2026-08-06 F0-2] JOIN type whitelist ¡ª anything outside this
+/* [GENE_FEATURE:2026-08-06 F0-2] JOIN type whitelist ï¿½ï¿½ anything outside this
  * set is rejected instead of interpolated into the SQL. */
 static zend_bool gene_db_mysql_join_type(const char *type, size_t type_len, char *out, size_t out_size) {
 	static const char *allowed[] = {
@@ -1051,7 +995,7 @@ static zend_bool gene_db_mysql_join_type(const char *type, size_t type_len, char
 
 /* [GENE_FEATURE:2026-08-06 F0-2] Build the ON clause from a structured
  * assoc array (leftColumn => rightColumn); both sides go through the
- * identifier quoting path. Raw strings are deliberately NOT accepted ¡ª a
+ * identifier quoting path. Raw strings are deliberately NOT accepted ï¿½ï¿½ a
  * free-form ON string would open a new injection surface around the
  * "?" placeholder binding used for data values. */
 static zend_bool gene_db_mysql_build_on(zval *on, smart_str *out) {
@@ -1271,7 +1215,7 @@ PHP_METHOD(gene_db_mysql, union)
 				if (Z_TYPE_P(data) == IS_ARRAY) {
 					/* [GENE_FIX:2026-08-07] Separate before mutating: the data
 					 * array may be shared (refcount>1) with userland, and
-					 * add_next_index_zval takes ownership before we addref ¡ª
+					 * add_next_index_zval takes ownership before we addref ï¿½ï¿½
 					 * addref first so a failed insert cannot leave a dangling ref. */
 					SEPARATE_ARRAY(data);
 					ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(sub_data), value) {
@@ -1404,7 +1348,7 @@ PHP_METHOD(gene_db_mysql, limit)
 
 /* [GENE_FEATURE:2026-08-18 3.4] Row locks are statement suffixes appended
  * after LIMIT. They only hold until the surrounding transaction ends, so
- * calling outside a transaction is almost always a mistake ¡ª warn cheaply
+ * calling outside a transaction is almost always a mistake ï¿½ï¿½ warn cheaply
  * via inTransaction() (plan: E_NOTICE, not an exception). */
 static void gene_db_mysql_set_lock(zval *self, const char *frag)
 {
@@ -1414,7 +1358,7 @@ static void gene_db_mysql_set_lock(zval *self, const char *frag)
 		gene_pdo_in_transaction(pdo_object, &r);
 		if (!zend_is_true(&r)) {
 			php_error_docref(NULL, E_NOTICE,
-				"%s outside a transaction ¡ª the lock is released when the statement ends",
+				"%s outside a transaction ï¿½ï¿½ the lock is released when the statement ends",
 				strstr(frag, "SHARE") ? "sharedLock()" : "lockForUpdate()");
 		}
 		if (!Z_ISUNDEF(r)) {
@@ -1602,7 +1546,7 @@ PHP_METHOD(gene_db_mysql, print)
 	smart_str_0(&sql);
 	zval z_row, z_sql;
 	/* [GENE_FIX:2026-08-19] sql.s stays NULL when no statement was built
-	 * (fresh handle / right after reset) ¡ª ZSTR_VAL(NULL) segfaults. */
+	 * (fresh handle / right after reset) ï¿½ï¿½ ZSTR_VAL(NULL) segfaults. */
 	ZVAL_STRING(&z_sql, sql.s ? ZSTR_VAL(sql.s) : "");
 	smart_str_free(&sql);
 
@@ -1699,7 +1643,7 @@ PHP_METHOD(gene_db_mysql, free)
 	} else {
 		/* [GENE_FIX:2026-08-19 N3] No-pool handles (e.g. a direct
 		 * new \Gene\Db\Mysql with ATTR_PERSISTENT) are covered by neither
-		 * the DI scan nor the pool chokepoint ¡ª check the transaction here. */
+		 * the DI scan nor the pool chokepoint ï¿½ï¿½ check the transaction here. */
 		zval *pdo = gene_db_prop_get(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_PDO]);
 		gene_db_tx_hygiene(pdo, "Db\\Mysql handle freed");
 		gene_db_prop_set_null(gene_strip_obj(self), gene_db_mysql_prop[GENE_DB_PROP_PDO]);
@@ -1798,8 +1742,13 @@ const zend_function_entry gene_db_mysql_methods[] = {
 /*
  * {{{ GENE_MINIT_FUNCTION
  */
+PHP_INI_BEGIN()
+    PHP_INI_ENTRY("gene.db_strict_identifiers", "0", PHP_INI_ALL, NULL)
+PHP_INI_END()
+
 GENE_MINIT_FUNCTION(db_mysql)
 {
+    REGISTER_INI_ENTRIES();
     zend_class_entry gene_db_mysql;
 	GENE_INIT_CLASS_ENTRY(gene_db_mysql, "Gene_Db_Mysql", "Gene\\Db\\Mysql", gene_db_mysql_methods);
 	gene_db_mysql_ce = zend_register_internal_class_ex(&gene_db_mysql, NULL);

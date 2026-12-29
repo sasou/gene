@@ -25,6 +25,9 @@ $app->bootstrap(APP_ROOT, CONF_DIR, [
     'debug_envs' => ['dev', 'test', 'gray'],
 ]);
 
+// bootstrap() sets the application root, but this probe skips run(), which
+// normally registers the framework loader before dispatch.
+spl_autoload_register([\Gene\Load::class, 'autoload']);
 $r = \Services\Admin\User::getInstance()->checkUser('admin', 'definitely-wrong-password');
 echo json_encode($r, JSON_UNESCAPED_UNICODE), "\n";
 

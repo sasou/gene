@@ -27,6 +27,7 @@
 
 
 #include "../gene.h"
+#include "../mvc/view.h"
 #include "../http/validate.h"
 #include "../factory/factory.h"
 
@@ -1445,6 +1446,10 @@ PHP_METHOD(gene_validate, rule_url)
 		RETURN_FALSE;
 	}
 
+	if (Z_TYPE_P(val) != IS_STRING || !gene_view_url_allowed(Z_STRVAL_P(val), Z_STRLEN_P(val)) ||
+		(strncasecmp(Z_STRVAL_P(val), "http://", 7) && strncasecmp(Z_STRVAL_P(val), "https://", 8))) {
+		RETURN_FALSE;
+	}
 	zval retval;
 	if (flags_l > 0) {
 		gene_filter(val, 273, flags_l, &retval);

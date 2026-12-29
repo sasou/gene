@@ -363,6 +363,12 @@ PHP_METHOD(gene_language, __get) {
     }
 
     /* Build cache key "dir:lang" using stack buffer (avoids smart_str heap alloc) */
+    const char *allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+    if (strspn(Z_STRVAL_P(dir_zv), allowed) != Z_STRLEN_P(dir_zv) ||
+        strspn(Z_STRVAL_P(lang_zv), allowed) != Z_STRLEN_P(lang_zv)) {
+        php_error_docref(NULL, E_WARNING, "Invalid language directory or locale");
+        RETURN_EMPTY_STRING();
+    }
     key_len = Z_STRLEN_P(dir_zv) + 1 + Z_STRLEN_P(lang_zv);
     if (key_len >= sizeof(key_stack)) {
         key_ptr = emalloc(key_len + 1);
@@ -396,7 +402,7 @@ PHP_METHOD(gene_language, __get) {
             zend_string *cache_key_zstr;
             ZVAL_UNDEF(&retval);
             zend_stream_init_filename(&file_handle, file);
-            if (zend_execute_scripts(ZEND_REQUIRE, &retval, 1, &file_handle) == SUCCESS) {
+            if (zend_execute_scripts(ZEND_INCLUDE, &retval, 1, &file_handle) == SUCCESS) {
                 if (Z_TYPE(retval) == IS_ARRAY) {
                     zval tmp;
                     /* transfer ownership instead of addref+dtor */

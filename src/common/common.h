@@ -34,7 +34,6 @@ char *insert_string(char * string, const char * source, const char * destination
 char *replace_string(char * string, char source, const char * destination);
 int ReplaceStr(char* sSrc, size_t buf_size, char* sMatchStr, char* sReplaceStr);
 char *insertAll(char * src, char oldChar, char newChar);
-void replace(char originalString[], char key[], char swap[], size_t buf_size);
 int findChildCnt(char* str1, const char* str2);
 int fullToHalf(char *sFullStr, char *sHalfStr);
 void remove_extra_space(char *str);

@@ -67,7 +67,7 @@ class LogTest
             $contents = file_get_contents($tmp);
             $structured = preg_match('/Structured context (\{[^}]*\})/', $contents, $matches)
                 && json_decode($matches[1], true) === ['key' => 'value'];
-            $fallback = str_ends_with($contents, 'Invalid context');
+            $fallback = str_ends_with(rtrim($contents, "\r\n"), 'Invalid context');
             if ($structured && $fallback) {
                 echo "✓ context JSON and encoding fallback work\n";
             } else {

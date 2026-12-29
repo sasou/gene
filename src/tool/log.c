@@ -342,6 +342,12 @@ static void gene_log_call_error_log(zend_string *log_line, zend_string *effectiv
 	zend_function *fn;
 	zval retval, params[3];
 	/* [GENE_PERF:2026-09-21 V3-3.4] opt-in persistent handle path. */
+	if (effective_file && (!ZSTR_LEN(log_line) || ZSTR_VAL(log_line)[ZSTR_LEN(log_line)-1] != '\n')) {
+		size_t n = ZSTR_LEN(log_line);
+		log_line = zend_string_extend(log_line, n + 1, 0);
+		ZSTR_VAL(log_line)[n] = '\n';
+		ZSTR_VAL(log_line)[n + 1] = 0;
+	}
 	if (effective_file && GENE_G(log_keep_open) && GENE_G(runtime_type) >= 2 &&
 		gene_log_write_persistent(effective_file, log_line)) {
 		if (log_line) zend_string_release(log_line);
@@ -369,7 +375,19 @@ static void gene_log_call_error_log(zend_string *log_line, zend_string *effectiv
 /* [GENE_FEATURE:2026-08-07] Added context parameter: when non-NULL and an
  * array with at least one element, it is JSON-encoded and appended to the
  * log line as ` {json}` for structured logging. */
-static void gene_log_write_message(zend_long level, const char *msg, zval *context) {
+static void gene_log_escape(smart_str *out, zend_string *msg) {
+	const char *p = ZSTR_VAL(msg), *start = p, *end = p + ZSTR_LEN(msg);
+	for (; p < end; ++p) {
+		if (*p == '\r' || *p == '\n' || !*p) {
+			smart_str_appendl(out, start, p - start);
+			smart_str_appendl(out, *p == '\r' ? "\\r" : *p ? "\\n" : "\\0", 2);
+			start = p + 1;
+		}
+	}
+	smart_str_appendl(out, start, end - start);
+}
+
+static void gene_log_write_message(zend_long level, zend_string *msg, zval *context) {
 	char datetime[32];
 	smart_str log_line = {0};
 	const char *level_name;
@@ -411,7 +429,7 @@ static void gene_log_write_message(zend_long level, const char *msg, zval *conte
 		smart_str_appends(&log_line, "] [Gene.");
 		smart_str_appends(&log_line, level_name);
 		smart_str_appends(&log_line, "] ");
-		smart_str_appends(&log_line, msg);
+		gene_log_escape(&log_line, msg);
 
 		if (ctx_use && Z_TYPE_P(ctx_use) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(ctx_use)) > 0) {
 			smart_str context_json = {0};
@@ -438,7 +456,7 @@ PHP_METHOD(gene_log, debug) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_DEBUG, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_DEBUG, message, context);
 }
 /* }}} */
 
@@ -449,7 +467,7 @@ PHP_METHOD(gene_log, info) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_INFO, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_INFO, message, context);
 }
 /* }}} */
 
@@ -460,7 +478,7 @@ PHP_METHOD(gene_log, notice) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_NOTICE, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_NOTICE, message, context);
 }
 /* }}} */
 
@@ -471,7 +489,7 @@ PHP_METHOD(gene_log, warning) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_WARNING, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_WARNING, message, context);
 }
 /* }}} */
 
@@ -482,7 +500,7 @@ PHP_METHOD(gene_log, error) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_ERROR, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_ERROR, message, context);
 }
 /* }}} */
 
@@ -494,7 +512,7 @@ PHP_METHOD(gene_log, critical) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_CRITICAL, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_CRITICAL, message, context);
 }
 /* }}} */
 
@@ -505,7 +523,7 @@ PHP_METHOD(gene_log, alert) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_ALERT, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_ALERT, message, context);
 }
 /* }}} */
 
@@ -516,7 +534,7 @@ PHP_METHOD(gene_log, emergency) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|a", &message, &context) == FAILURE) {
 		return;
 	}
-	gene_log_write_message(GENE_LOG_LEVEL_EMERGENCY, ZSTR_VAL(message), context);
+	gene_log_write_message(GENE_LOG_LEVEL_EMERGENCY, message, context);
 }
 /* }}} */
 
@@ -589,7 +607,6 @@ PHP_METHOD(gene_log, exception) {
 
 	{
 		const char *class_name = ZSTR_VAL(Z_OBJCE_P(ex)->name);
-		const char *msg_str = (Z_TYPE(msg_val) == IS_STRING) ? Z_STRVAL(msg_val) : "";
 		const char *file_str = (Z_TYPE(file_val) == IS_STRING) ? Z_STRVAL(file_val) : "";
 		zend_long line_num = (Z_TYPE(line_val) == IS_LONG) ? Z_LVAL(line_val) : 0;
 		const char *trace_str = (Z_TYPE(trace_val) == IS_STRING) ? Z_STRVAL(trace_val) : "";
@@ -599,14 +616,14 @@ PHP_METHOD(gene_log, exception) {
 		smart_str_appends(&log_line, "] [Gene.ERROR] [");
 		smart_str_appends(&log_line, class_name);
 		smart_str_appends(&log_line, "] ");
-		smart_str_appends(&log_line, msg_str);
+		gene_log_escape(&log_line, Z_STR(msg_val));
 		smart_str_appends(&log_line, " in ");
 		smart_str_appends(&log_line, file_str);
 		smart_str_appendc(&log_line, ':');
 		smart_str_append_long(&log_line, line_num);
 		smart_str_appendc(&log_line, '\n');
 		if (extra_msg && ZSTR_LEN(extra_msg) > 0) {
-			smart_str_appendl(&log_line, ZSTR_VAL(extra_msg), ZSTR_LEN(extra_msg));
+			gene_log_escape(&log_line, extra_msg);
 			smart_str_appendc(&log_line, '\n');
 		}
 		smart_str_appends(&log_line, trace_str);

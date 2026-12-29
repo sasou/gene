@@ -307,13 +307,13 @@ void gene_orm_db_reset(zval *db)
 		return;
 	}
 	ce = Z_OBJCE_P(db);
-	if (ce == gene_db_mysql_ce) {
+	if (instanceof_function(ce, gene_db_mysql_ce)) {
 		mysql_reset_sql_params(db);
-	} else if (ce == gene_db_sqlite_ce) {
+	} else if (instanceof_function(ce, gene_db_sqlite_ce)) {
 		sqlite_reset_sql_params(db);
-	} else if (ce == gene_db_pgsql_ce) {
+	} else if (instanceof_function(ce, gene_db_pgsql_ce)) {
 		pgsql_reset_sql_params(db);
-	} else if (ce == gene_db_mssql_ce) {
+	} else if (instanceof_function(ce, gene_db_mssql_ce)) {
 		mssql_reset_sql_params(db);
 	} else {
 		/* Unknown driver �� fall back to public reset(). [GENE_FIX:2026-08-19 N4]
@@ -350,8 +350,8 @@ int gene_orm_db_call(zval *db, const char *method, uint32_t argc, zval *argv, zv
 	ZVAL_UNDEF(retval);
 	if (db && Z_TYPE_P(db) == IS_OBJECT) {
 		ce = Z_OBJCE_P(db);
-		if (ce == gene_db_mysql_ce || ce == gene_db_sqlite_ce ||
-			ce == gene_db_pgsql_ce || ce == gene_db_mssql_ce) {
+		if (instanceof_function(ce, gene_db_mysql_ce) || instanceof_function(ce, gene_db_sqlite_ce) ||
+			instanceof_function(ce, gene_db_pgsql_ce) || instanceof_function(ce, gene_db_mssql_ce)) {
 			method_len = strlen(method);
 			if (method_len < sizeof(method_lc)) {
 				zend_str_tolower_copy(method_lc, method, method_len);
@@ -381,16 +381,16 @@ int gene_orm_db_kind(zval *db)
 		return GENE_ORM_DB_UNKNOWN;
 	}
 	ce = Z_OBJCE_P(db);
-	if (ce == gene_db_mysql_ce) {
+	if (instanceof_function(ce, gene_db_mysql_ce)) {
 		return GENE_ORM_DB_MYSQL;
 	}
-	if (ce == gene_db_sqlite_ce) {
+	if (instanceof_function(ce, gene_db_sqlite_ce)) {
 		return GENE_ORM_DB_SQLITE;
 	}
-	if (ce == gene_db_pgsql_ce) {
+	if (instanceof_function(ce, gene_db_pgsql_ce)) {
 		return GENE_ORM_DB_PGSQL;
 	}
-	if (ce == gene_db_mssql_ce) {
+	if (instanceof_function(ce, gene_db_mssql_ce)) {
 		return GENE_ORM_DB_MSSQL;
 	}
 	return GENE_ORM_DB_UNKNOWN;
@@ -613,7 +613,7 @@ void gene_orm_db_limit(zval *db, zend_long offset, zend_long limit)
 	 * class entries like gene_orm_db_reset() does; unknown drivers get the
 	 * documented default: LIMIT count OFFSET offset. */
 	ce = Z_OBJCE_P(db);
-	if (ce == gene_db_mysql_ce) {
+	if (instanceof_function(ce, gene_db_mysql_ce)) {
 		mysql_style = 1;
 	}
 	if (mysql_style) {
@@ -994,7 +994,7 @@ void gene_orm_version_prefetch(zval *db, gene_orm_meta_t *meta, zval *keys, zval
 	}
 	if (Z_TYPE_P(pk) == IS_ARRAY) {
 		smart_str buf = {0};
-		smart_str_append(&buf, meta->primary_key);
+		gene_orm_append_pk(&buf, db, meta->primary_key);
 		smart_str_appends(&buf, " in(?)");
 		smart_str_0(&buf);
 		ZVAL_STR(&args[0], buf.s);
@@ -1011,7 +1011,7 @@ void gene_orm_version_prefetch(zval *db, gene_orm_meta_t *meta, zval *keys, zval
 		}
 	} else {
 		smart_str buf = {0};
-		smart_str_append(&buf, meta->primary_key);
+		gene_orm_append_pk(&buf, db, meta->primary_key);
 		smart_str_appends(&buf, "=?");
 		smart_str_0(&buf);
 		ZVAL_STR(&args[0], buf.s);

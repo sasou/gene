@@ -2983,7 +2983,7 @@ PHP_METHOD(gene_router, __call) {
 	zval content, composed_hook;
 	ZVAL_UNDEF(&content);
 	ZVAL_UNDEF(&composed_hook);
-	zend_long methodlen;
+	size_t methodlen;
 	int is_string_route = 0;
 	int is_closure_route = 0;
 	zval fid_zv;
@@ -3001,7 +3001,7 @@ PHP_METHOD(gene_router, __call) {
 		 RETURN_NULL();
 	 }
  
-	 gene_strtolower(method);
+	 method = zend_str_tolower_dup(method, methodlen);
 	 if (IS_ARRAY == Z_TYPE_P(val)) {
 		 zval path_str_zv;
 		 ZVAL_UNDEF(&path_str_zv);
@@ -3069,6 +3069,7 @@ PHP_METHOD(gene_router, __call) {
 			 zval_ptr_dtor(&content);
 			 if (Z_TYPE(fid_zv) != IS_UNDEF) zval_ptr_dtor(&fid_zv);
 			 if (Z_TYPE(composed_hook) != IS_UNDEF) zval_ptr_dtor(&composed_hook);
+			 efree(method);
 			 RETURN_THROWS();
 		 }
  
@@ -3287,6 +3288,7 @@ PHP_METHOD(gene_router, __call) {
 			zval_ptr_dtor(&pathvals);
 			if (Z_TYPE(fid_zv) != IS_UNDEF) zval_ptr_dtor(&fid_zv);
 			if (Z_TYPE(composed_hook) != IS_UNDEF) zval_ptr_dtor(&composed_hook);
+			efree(method);
 			RETURN_ZVAL(self, 1, 0);
 		}
 	}
@@ -3358,6 +3360,7 @@ PHP_METHOD(gene_router, __call) {
 			 zval_ptr_dtor(&content);
 			 if (Z_TYPE(fid_zv) != IS_UNDEF) zval_ptr_dtor(&fid_zv);
 			 if (Z_TYPE(composed_hook) != IS_UNDEF) zval_ptr_dtor(&composed_hook);
+			 efree(method);
 			 RETURN_ZVAL(self, 1, 0);
 		 }
 	 }
@@ -3370,6 +3373,7 @@ PHP_METHOD(gene_router, __call) {
 	 }
 	 if (Z_TYPE(fid_zv) != IS_UNDEF) zval_ptr_dtor(&fid_zv);
 	 if (Z_TYPE(composed_hook) != IS_UNDEF) zval_ptr_dtor(&composed_hook);
+	 efree(method);
 	 RETURN_ZVAL(self, 1, 0);
  }
  /* }}} */
@@ -3851,7 +3855,7 @@ PHP_METHOD(gene_router, __call) {
  PHP_METHOD(gene_router, dispatch) {
 	 char *class = NULL, *action = NULL;
 	 char *class_alloc = NULL, *action_alloc = NULL, *tmp_alloc = NULL;
-	 zend_long class_len = 0, action_len = 0;
+	 size_t class_len = 0, action_len = 0;
 	 size_t class_name_len = 0, action_name_len = 0;
 	 zval *params = NULL, classObject;
 	 gene_request_context *ctx;
@@ -3885,8 +3889,11 @@ PHP_METHOD(gene_router, __call) {
 				 action = action_alloc;
 			 }
 		 }
+		 if (!action_alloc) {
+			 action = action_alloc = estrndup(action, action_name_len);
+		 }
 		 gene_strtolower(action);
-		 action_len = (zend_long)action_name_len;
+
 		 if (Z_TYPE(classObject) == IS_OBJECT
 				 && zend_hash_str_exists(&(Z_OBJCE(classObject)->function_table), action, action_name_len)) {
 			 zval ret;

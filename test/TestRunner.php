@@ -169,6 +169,9 @@ class TestRunner
         if ($phpArgs !== '') {
             $command[] = $phpArgs;
         }
+        if (realpath($testPath) === __DIR__ . DIRECTORY_SEPARATOR . 'ExecuteTest.php') {
+            $command[] = '-d gene.enable_execute=1';
+        }
         $command[] = escapeshellarg($testPath);
         $pipes = [];
         $process = proc_open(implode(' ', $command), [

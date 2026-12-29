@@ -1258,6 +1258,46 @@ PHP_METHOD(gene_redis_pool, getInstance)
  *      Overflow connections are auto-discarded in put(), shrinking back to max.
  * Returns null only when overflow creation itself fails.
  */
+/* Keep strong identities in a private property visible to the GC. */
+static HashTable *rpool_loans(zval *self) {
+    zval *loans = zend_read_property(gene_redis_pool_ce, gene_strip_obj(self), ZEND_STRL("borrowed"), 1, NULL);
+    if (Z_TYPE_P(loans) != IS_ARRAY) array_init(loans);
+    SEPARATE_ARRAY(loans);
+    return Z_ARRVAL_P(loans);
+}
+
+static void rpool_lend(zval *self, zval *redis) {
+    Z_ADDREF_P(redis);
+    zend_hash_index_update(rpool_loans(self), Z_OBJ_HANDLE_P(redis), redis);
+}
+
+static bool rpool_take_back(zval *self, zval *redis) {
+    HashTable *loans = rpool_loans(self);
+    zval *loan = zend_hash_index_find(loans, Z_OBJ_HANDLE_P(redis));
+    if (!loan || Z_TYPE_P(loan) != IS_OBJECT || Z_OBJ_P(loan) != Z_OBJ_P(redis)) return false;
+    zend_hash_index_del(loans, Z_OBJ_HANDLE_P(redis));
+    return true;
+}
+
+/* Only atomic clients on DB 0 with a normal PONG can re-enter the idle list.
+ * A queued reply, subscription response or unknown driver fails closed. */
+static bool rpool_reusable(zval *redis) {
+    static const char *checks[] = {"getmode", "getdbnum", "ping"};
+    for (int i = 0; i < 3; i++) {
+        zval ret;
+        ZVAL_UNDEF(&ret);
+        if (!zend_hash_str_exists(&Z_OBJCE_P(redis)->function_table, checks[i], strlen(checks[i]))) return false;
+        gene_factory_call(redis, (char *)checks[i], strlen(checks[i]), NULL, &ret);
+        bool valid = i < 2 ? Z_TYPE(ret) == IS_LONG && Z_LVAL(ret) == 0 :
+            Z_TYPE(ret) == IS_TRUE || (Z_TYPE(ret) == IS_STRING &&
+            (zend_string_equals_literal(Z_STR(ret), "+PONG") || zend_string_equals_literal(Z_STR(ret), "PONG")));
+        zval_ptr_dtor(&ret);
+        if (EG(exception)) { zend_clear_exception(); return false; }
+        if (!valid) return false;
+    }
+    return true;
+}
+
 PHP_METHOD(gene_redis_pool, get)
 {
     zval *self    = getThis();
@@ -1293,6 +1333,7 @@ PHP_METHOD(gene_redis_pool, get)
                     /* Skip liveness check - dead connections are handled
                      * by the caller (catch - remove - re-get) and by
                      * the periodic recycleIdle() timer. */
+                    rpool_lend(self, &conn);
                     RETVAL_ZVAL(&conn, 0, 0);
                     return;
                 }
@@ -1323,6 +1364,7 @@ PHP_METHOD(gene_redis_pool, get)
                     RETURN_NULL();
                 }
                 if (Z_TYPE(conn) == IS_OBJECT) {
+                    rpool_lend(self, &conn);
                     RETURN_ZVAL(&conn, 0, 0);
                 }
                 rpool_decrement_count_unchecked(self);
@@ -1357,6 +1399,7 @@ PHP_METHOD(gene_redis_pool, get)
                     /* [GENE_PERF:2026-04-27] packed indexed array: idx 0 = conn */
                     zval *conn = zend_hash_index_find(Z_ARRVAL(item), 0);
                     if (conn && Z_TYPE_P(conn) == IS_OBJECT) {
+                        rpool_lend(self, conn);
                         RETVAL_ZVAL(conn, 1, 0);
                         zval_ptr_dtor(&item);
                         return;
@@ -1407,6 +1450,7 @@ PHP_METHOD(gene_redis_pool, get)
                         "Gene\\Cache\\RedisPool: pool exhausted "
                         "(max=%ld, current=%ld), overflow connection created",
                         (long)rpool_get_max(self), (long)rpool_get_count(self));
+                    rpool_lend(self, &overflow);
                     RETURN_ZVAL(&overflow, 0, 0);
                 }
                 rpool_decrement_count(self);
@@ -1435,6 +1479,7 @@ PHP_METHOD(gene_redis_pool, put)
     }
 
     if (!rpool_pid_valid(self)) return;
+    if (!rpool_take_back(self, redis)) return;
     if (rpool_is_closed(self)) {
         /* [GENE_FIX:2026-09-21] Mirrors db/pool.c: a connection handed back
          * while close() is still draining must release its slot, otherwise
@@ -1457,8 +1502,14 @@ PHP_METHOD(gene_redis_pool, put)
         return;
     }
 
-    /* Skip liveness check �� dead connections are caught by recycleIdle().
-     * Avoiding Redis::ping() saves one network RT per put(). */
+    if (!rpool_reusable(redis)) {
+        if (!rpool_is_closed(self) || rpool_get_count(self) > 0) rpool_decrement_count(self);
+        return;
+    }
+    if (rpool_is_closed(self)) {
+        if (rpool_get_count(self) > 0) rpool_decrement_count(self);
+        return;
+    }
 
     /* Auto-shrink overflow with the decrement symmetric to the successful
      * reservation/overflow increment. Pool objects are PID-bound. */
@@ -1493,6 +1544,14 @@ PHP_METHOD(gene_redis_pool, remove)
 {
     zval *self = getThis();
     if (!rpool_pid_valid(self)) return;
+    zval *redis = NULL;
+    if (zend_parse_parameters(ZEND_NUM_ARGS(), "|o", &redis) == FAILURE) return;
+    if (!redis) {
+        HashTable *loans = rpool_loans(self);
+        if (zend_hash_num_elements(loans) != 1) return;
+        ZEND_HASH_FOREACH_VAL(loans, redis) { break; } ZEND_HASH_FOREACH_END();
+    }
+    if (!redis || !rpool_take_back(self, redis)) return;
     if (rpool_is_closed(self)) {
         /* Same accounting rule as put(): release the slot while close() is
          * draining, but stay a no-op once the channel has been nulled. */
@@ -1583,6 +1642,7 @@ PHP_METHOD(gene_redis_pool, close)
             if (!Z_ISUNDEF(close_rv)) zval_ptr_dtor(&close_rv);
         }
         /* d) force-reset count; in-use connections self-discard via put() */
+        zend_hash_clean(rpool_loans(self));
         rpool_set_count(self, 0);
 
         /* [GENE_FIX:2026-04-27] Null the channel property NOW so its refcount
@@ -1869,7 +1929,9 @@ void gene_redis_pool_notify_remove(zend_class_entry *redis_ce, zval *self,
         zval retval;
         ZVAL_UNDEF(&retval);
         if (EXPECTED(fn_rm)) {
-            zend_call_known_function(fn_rm, Z_OBJ_P(pool), gene_redis_pool_ce, &retval, 0, NULL, NULL);
+            zval *conn = zend_read_property(redis_ce, gene_strip_obj(self), ZEND_STRL("obj"), 1, NULL);
+            if (conn && Z_TYPE_P(conn) == IS_OBJECT)
+                zend_call_known_function(fn_rm, Z_OBJ_P(pool), gene_redis_pool_ce, &retval, 1, conn, NULL);
         }
         if (!Z_ISUNDEF(retval)) zval_ptr_dtor(&retval);
     }
@@ -1877,6 +1939,9 @@ void gene_redis_pool_notify_remove(zend_class_entry *redis_ce, zval *self,
 
 /* ====================== Method table ====================== */
 
+ZEND_BEGIN_ARG_INFO_EX(gene_rpool_remove_args, 0, 0, 0)
+    ZEND_ARG_INFO(0, redis)
+ZEND_END_ARG_INFO()
 PHP_METHOD(gene_redis_pool, __clone) {}
 
 const zend_function_entry gene_redis_pool_methods[] = {
@@ -1887,7 +1952,7 @@ const zend_function_entry gene_redis_pool_methods[] = {
     PHP_ME(gene_redis_pool, getInstance,  gene_redis_pool_get_instance_arginfo,  ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
     PHP_ME(gene_redis_pool, get,          gene_redis_pool_void_arginfo,          ZEND_ACC_PUBLIC)
     PHP_ME(gene_redis_pool, put,          gene_redis_pool_put_arginfo,           ZEND_ACC_PUBLIC)
-    PHP_ME(gene_redis_pool, remove,       gene_redis_pool_void_arginfo,          ZEND_ACC_PUBLIC)
+    PHP_ME(gene_redis_pool, remove,       gene_rpool_remove_args,          ZEND_ACC_PUBLIC)
     PHP_ME(gene_redis_pool, close,        gene_redis_pool_void_arginfo,          ZEND_ACC_PUBLIC)
     PHP_ME(gene_redis_pool, closeAll,     gene_redis_pool_void_arginfo,          ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
     PHP_ME(gene_redis_pool, stopTimers,   gene_redis_pool_void_arginfo,          ZEND_ACC_PUBLIC|ZEND_ACC_STATIC)
@@ -1917,6 +1982,7 @@ GENE_MINIT_FUNCTION(redis_pool)
     gene_redis_pool_ce->ce_flags |= ZEND_ACC_ALLOW_DYNAMIC_PROPERTIES;
 #endif
 
+    zend_declare_property_null(gene_redis_pool_ce, ZEND_STRL("borrowed"), ZEND_ACC_PRIVATE);
     zend_declare_property_null(gene_redis_pool_ce,
         ZEND_STRL(GENE_REDIS_POOL_PROPERTY_CHANNEL),   ZEND_ACC_PROTECTED);
     zend_declare_property_null(gene_redis_pool_ce,

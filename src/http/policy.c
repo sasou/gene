@@ -836,7 +836,7 @@ int gene_store_once(zval *store, zend_string *key, zend_long ttl) {
 /* nonce single-use. A configured-but-missing component is a deployment
  * error → reject (fail closed, visible at once). A store outage → accept
  * with a diag (time skew still bounds replay; internal APIs stay up). */
-zend_bool gene_policy_nonce_check(zend_string *component, zend_string *key, zend_long ttl) {
+static zend_bool gene_policy_nonce_check_ex(zend_string *component, zend_string *key, zend_long ttl, zend_bool closed) {
 	zval *store = gene_di_get(component);
 	int r;
 	if (!store || Z_TYPE_P(store) != IS_OBJECT) {
@@ -845,10 +845,14 @@ zend_bool gene_policy_nonce_check(zend_string *component, zend_string *key, zend
 	}
 	r = gene_store_once(store, key, ttl);
 	if (r < 0) {
-		gene_log_diag(E_WARNING, "Gene restGuard: nonce store '%s' unavailable, replay check skipped", ZSTR_VAL(component));
-		return 1;
+		gene_log_diag(E_WARNING, "Gene restGuard: nonce store '%s' unavailable", ZSTR_VAL(component));
+		return !closed;
 	}
 	return r == 1;
+}
+
+zend_bool gene_policy_nonce_check(zend_string *component, zend_string *key, zend_long ttl) {
+	return gene_policy_nonce_check_ex(component, key, ttl, 0);
 }
 
 /* Signed request target: path plus raw query string ("?a=1" covered by the
@@ -1002,12 +1006,17 @@ static int gene_policy_rest_run(zval *cfg, const gene_policy_req *req) {
 				/* nonce replay check */
 				{
 					zend_string *comp = gene_policy_cfg_str(cfg, ZEND_STRL("nonce"));
+					ZEND_TLS zend_bool warned = 0;
+					if ((!comp || !ZSTR_LEN(comp)) && !warned) {
+						warned = 1;
+						gene_log_diag(E_WARNING, "Gene restGuard: no nonce store configured");
+					}
 					if (comp) {
 						smart_str k = {0};
 						smart_str_appends(&k, "gene:rest:nonce:");
 						smart_str_append(&k, Z_STR_P(nonce_v));
 						smart_str_0(&k);
-						if (k.s && !gene_policy_nonce_check(comp, k.s, skew * 2)) {
+						if (k.s && !gene_policy_nonce_check_ex(comp, k.s, skew * 2, gene_policy_cfg_bool(cfg, ZEND_STRL("fail_closed"), 0))) {
 							smart_str_free(&k);
 							gene_policy_deny(fail_msg ? ZSTR_VAL(fail_msg) : GENE_MSG_UNAUTHORIZED, fail_code);
 							return 1;

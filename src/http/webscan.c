@@ -423,14 +423,25 @@ static int gene_webscan_is_white(zval *server, zend_string *path, zval *white_di
         ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(white_urls), key, item) {
             zend_string *query_item;
             int hit;
-            if (!key || !gene_webscan_icontains(p, plen, ZSTR_VAL(key), ZSTR_LEN(key))) {
+            if (!key || !gene_webscan_white_dir_hit(p, plen, ZSTR_VAL(key), ZSTR_LEN(key))) {
                 continue;
             }
             query_item = zval_get_string(item);
             if (ZSTR_LEN(query_item) == 0) {
                 hit = qs_len == 0;
             } else {
-                hit = gene_webscan_icontains(qs, qs_len, ZSTR_VAL(query_item), ZSTR_LEN(query_item));
+                const char *cur = qs, *end = qs + qs_len;
+                hit = 0;
+                while (cur < end) {
+                    const char *sep = memchr(cur, '&', end - cur);
+                    size_t n = (size_t)((sep ? sep : end) - cur);
+                    if (zend_string_equals_cstr(query_item, cur, n)) {
+                        hit = 1;
+                        break;
+                    }
+                    if (!sep) break;
+                    cur = sep + 1;
+                }
             }
             zend_string_release(query_item);
             if (hit) {

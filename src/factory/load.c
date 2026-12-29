@@ -167,6 +167,7 @@ void gene_load_file_by_class_name (char *className) {
 
 	if (!gene_load_import(filePath, NULL, NULL, 1)) {
 		if (GENE_G(use_library)) {
+			if (file_path_heap) efree(filePath);
 			file_path_len = strlen(GENE_G(library_root)) + 1 + class_len + 4;
 			if (file_path_len >= sizeof(file_path_buf)) {
 				filePath = emalloc(file_path_len + 1);

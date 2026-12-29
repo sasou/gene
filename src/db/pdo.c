@@ -485,10 +485,20 @@ void gene_quote_identifier(smart_str *dest, const char *name, size_t len, char o
     gene_quote_dotpath(dest, name, len, oq, cq);
 }/*}}}*/
 
+static bool gene_strict_name(const char *s, size_t n)
+{
+    zend_string *name = zend_string_init(s, n, 0);
+    bool ok = gene_db_valid_identifier(name);
+    zend_string_release(name);
+    if (!ok && !EG(exception)) zend_value_error("Expected a database identifier or dotted path");
+    return ok;
+}
+
 char *gene_quote_table(const char *name, char oq, char cq) /*{{{*/
 {
     smart_str dst = {0};
     size_t len = strlen(name);
+    if (INI_BOOL("gene.db_strict_identifiers") && !gene_strict_name(name, len)) return str_init("");
     if (len == 0) return str_init("");
     /* [GENE_AUDIT:2026-07-05 P2-N1] Pre-quoted passthrough requires no
      * injection markers — see gene_quote_segment. Dirty input falls through
@@ -552,6 +562,10 @@ char *gene_quote_columns(const char *name, char oq, char cq) /*{{{*/
             size_t ilen = i - start, b = 0, e = ilen;
             while (b < e && (item[b] == ' ' || item[b] == '\t' || item[b] == '\n' || item[b] == '\r')) b++;
             while (e > b && (item[e-1] == ' ' || item[e-1] == '\t' || item[e-1] == '\n' || item[e-1] == '\r')) e--;
+            if (INI_BOOL("gene.db_strict_identifiers") && !(e-b == 1 && item[b] == '*') && !gene_strict_name(item+b, e-b)) {
+                smart_str_free(&dst);
+                return str_init("");
+            }
             if (!first) smart_str_appends(&dst, ",");
             first = 0;
             if (e > b) {
@@ -683,7 +697,11 @@ void array_to_string(zval *array, char **result, char oq, char cq)
     		pre = 1;
     	}
         if ( Z_TYPE_P(value) == IS_OBJECT ) convert_to_string(value);
-        if ( (Z_TYPE_P(value) == IS_STRING) && isalpha(*(Z_STRVAL_P(value))) ) {
+        if (INI_BOOL("gene.db_strict_identifiers") && Z_TYPE_P(value) != IS_STRING) {
+            zend_value_error("Expected an identifier in fields");
+            break;
+        }
+        if (Z_TYPE_P(value) == IS_STRING && (INI_BOOL("gene.db_strict_identifiers") || isalpha((unsigned char)*Z_STRVAL_P(value)))) {
 			char *quoted = gene_quote_columns(Z_STRVAL_P(value), oq, cq);
 			smart_str_appends(&field_str, quoted);
 			efree(quoted);
@@ -709,7 +727,11 @@ void mssql_array_to_string(zval *array, char **result, char oq, char cq)
     		pre = 1;
     	}
         if ( Z_TYPE_P(value) == IS_OBJECT ) convert_to_string(value);
-        if ( (Z_TYPE_P(value) == IS_STRING) && isalpha(*(Z_STRVAL_P(value))) ) {
+        if (INI_BOOL("gene.db_strict_identifiers") && Z_TYPE_P(value) != IS_STRING) {
+            zend_value_error("Expected an identifier in fields");
+            break;
+        }
+        if (Z_TYPE_P(value) == IS_STRING && (INI_BOOL("gene.db_strict_identifiers") || isalpha((unsigned char)*Z_STRVAL_P(value)))) {
 			char *quoted = gene_quote_columns(Z_STRVAL_P(value), oq, cq);
 			smart_str_appends(&field_str, quoted);
 			efree(quoted);
@@ -721,8 +743,17 @@ void mssql_array_to_string(zval *array, char **result, char oq, char cq)
     smart_str_free(&field_str);
 }/*}}}*/
 
+static bool gene_pdo_ready(zval *object, zval *result)
+{
+    if (object && Z_TYPE_P(object) == IS_OBJECT) return true;
+    if (result) ZVAL_UNDEF(result);
+    if (!EG(exception)) zend_throw_exception_ex(NULL, 0, "no PDO connection");
+    return false;
+}
+
 void gene_pdo_construct(zval *pdo_object, zval *dsn, zval *user, zval *pass, zval *options) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, NULL))) return;
     zval retval;
     /* [GENE_FIX:2026-08-09 H1] Drivers look up username/password with
      * zend_hash_str_find and pass NULL through unchecked — dereferencing a
@@ -757,6 +788,7 @@ void gene_pdo_construct(zval *pdo_object, zval *dsn, zval *user, zval *pass, zva
 
 void gene_pdo_begin_transaction(zval *pdo_object, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("begintransaction"));
     if (EXPECTED(fn)) {
@@ -766,6 +798,7 @@ void gene_pdo_begin_transaction(zval *pdo_object, zval *retval) /*{{{*/
 
 void gene_pdo_commit(zval *pdo_object, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("commit"));
     if (EXPECTED(fn)) {
@@ -782,6 +815,7 @@ void gene_pdo_commit(zval *pdo_object, zval *retval)/*{{{*/
 
 void gene_pdo_exec(zval *pdo_object, char *sql, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("exec"));
     if (EXPECTED(fn)) {
@@ -801,6 +835,7 @@ void gene_pdo_exec(zval *pdo_object, char *sql, zval *retval) /*{{{*/
 
 void gene_pdo_in_transaction(zval *pdo_object, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("intransaction"));
     if (EXPECTED(fn)) {
@@ -810,6 +845,7 @@ void gene_pdo_in_transaction(zval *pdo_object, zval *retval) /*{{{*/
 
 void gene_pdo_last_insert_id(zval *pdo_object, char *name, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("lastinsertid"));
     if (EXPECTED(fn)) {
@@ -828,6 +864,7 @@ void gene_pdo_last_insert_id(zval *pdo_object, char *name, zval *retval) /*{{{*/
  * escape string literals without reaching for the raw PDO handle. */
 void gene_pdo_quote(zval *pdo_object, zend_string *str, zend_long param_type, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("quote"));
     if (EXPECTED(fn)) {
@@ -840,6 +877,7 @@ void gene_pdo_quote(zval *pdo_object, zend_string *str, zend_long param_type, zv
 
 void gene_pdo_error_code(zval *pdo_object, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("errorcode"));
     if (EXPECTED(fn)) {
@@ -849,6 +887,7 @@ void gene_pdo_error_code(zval *pdo_object, zval *retval) /*{{{*/
 
 void gene_pdo_error_info(zval *pdo_object, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("errorinfo"));
     if (EXPECTED(fn)) {
@@ -884,6 +923,7 @@ bool show_sql_errors(zval *pdo_object)
 
 void gene_pdo_prepare(zval *pdo_object, char *sql, zval *retval) /*{{{ RETURN a PDOStatement */
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("prepare"));
     if (EXPECTED(fn) && sql) {
@@ -896,6 +936,7 @@ void gene_pdo_prepare(zval *pdo_object, char *sql, zval *retval) /*{{{ RETURN a 
 
 void gene_pdo_rollback(zval *pdo_object, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("rollback"));
     if (EXPECTED(fn)) {
@@ -996,6 +1037,7 @@ void gene_pdo_run_transaction(zval *pdo_object, zend_fcall_info *fci, zend_fcall
 
 void gene_pdo_get_attribute(zval *pdo_object, zend_long attr, zval *retval) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("getattribute"));
     if (EXPECTED(fn)) {
@@ -1007,6 +1049,7 @@ void gene_pdo_get_attribute(zval *pdo_object, zend_long attr, zval *retval) /*{{
 
 void gene_pdo_set_attribute(zval *pdo_object, zend_long attr, zend_long value) /*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdo_object, NULL))) return;
     zval retval, params[2];
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdo_object)->function_table, ZEND_STRL("setattribute"));
     if (EXPECTED(fn)) {
@@ -1106,6 +1149,7 @@ void gene_db_tx_hygiene(zval *pdo_object, const char *who) /*{{{*/
 
 void gene_pdo_statement_execute(zval *pdostatement_obj, zval *bind_parameters, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("execute"));
     if (EXPECTED(fn)) {
@@ -1129,6 +1173,7 @@ void gene_pdo_statement_execute(zval *pdostatement_obj, zval *bind_parameters, z
 
 void gene_pdo_statement_fetch(zval *pdostatement_obj, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("fetch"));
     if (EXPECTED(fn)) {
@@ -1138,6 +1183,7 @@ void gene_pdo_statement_fetch(zval *pdostatement_obj, zval *retval)/*{{{*/
 
 void gene_pdo_statement_fetch_all(zval *pdostatement_obj, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("fetchall"));
     if (EXPECTED(fn)) {
@@ -1147,6 +1193,7 @@ void gene_pdo_statement_fetch_all(zval *pdostatement_obj, zval *retval)/*{{{*/
 
 void gene_pdo_statement_fetch_column(zval *pdostatement_obj, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("fetchcolumn"));
     if (EXPECTED(fn)) {
@@ -1156,6 +1203,7 @@ void gene_pdo_statement_fetch_column(zval *pdostatement_obj, zval *retval)/*{{{*
 
 void gene_pdo_statement_fetch_object(zval *pdostatement_obj, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("fetchobject"));
     if (EXPECTED(fn)) {
@@ -1166,6 +1214,7 @@ void gene_pdo_statement_fetch_object(zval *pdostatement_obj, zval *retval)/*{{{*
 
 void gene_pdo_statement_row_count(zval *pdostatement_obj, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("rowcount"));
     if (EXPECTED(fn)) {
@@ -1175,6 +1224,7 @@ void gene_pdo_statement_row_count(zval *pdostatement_obj, zval *retval)/*{{{*/
 
 void gene_pdo_statement_set_fetch_mode(zval *pdostatement_obj, int fetch_style, zval *retval)/*{{{*/
 {
+    if (UNEXPECTED(!gene_pdo_ready(pdostatement_obj, retval))) return;
     ZVAL_UNDEF(retval);
     zend_function *fn = zend_hash_str_find_ptr(&Z_OBJCE_P(pdostatement_obj)->function_table, ZEND_STRL("setfetchmode"));
     if (EXPECTED(fn)) {
@@ -1258,10 +1308,13 @@ void gene_insert_field_value_batch(zval *fields, smart_str *field_str, smart_str
     smart_str_0(value_str);
 }
 
-void gene_insert_field_value_batch_other(zval *fields, smart_str *value_str, zval *field_value) {
+void gene_insert_field_value_batch_other(zval *first, zval *fields, smart_str *value_str, zval *field_value) {
 	zval *value = NULL;
 	bool pre = 0;
-	ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields), value) {
+	zend_string *key;
+    zend_ulong index;
+    ZEND_HASH_FOREACH_KEY(Z_ARRVAL_P(first), index, key) {
+        value = key ? zend_hash_find(Z_ARRVAL_P(fields), key) : zend_hash_index_find(Z_ARRVAL_P(fields), index);
     	if (pre) {
     		smart_str_appends(value_str, ",");
     	} else {
@@ -1300,187 +1353,175 @@ void gene_update_field_value(zval *fields, smart_str *field_str, zval *field_val
     smart_str_0(field_str);
 }
 
-void makeWhere(zval *self, smart_str *where_str, zval *where, zval *field_value) {
-	zval *obj = NULL, *value = NULL,  *ops = NULL, *condition = NULL, *other, *tmp = NULL;
-	bool pre = 0;
-	zend_string *key = NULL;
-	zend_long id;
-	char oq = '`', cq = '`';
-
-	/* Quote identifiers per driver (Mysql/Sqlite: `; Pgsql: "; Mssql: []) */
-	if (self && Z_TYPE_P(self) == IS_OBJECT) {
-		const char *cname = ZSTR_VAL(Z_OBJCE_P(self)->name);
-		if (strstr(cname, "Pgsql") || strstr(cname, "pgsql")) {
-			oq = cq = '"';
-		} else if (strstr(cname, "Mssql") || strstr(cname, "mssql")) {
-			oq = '[';
-			cq = ']';
-		}
-	}
-
-	/* [GENE_FIX:2026-04-27] Defensive NULL guard: ZSTR_LEN(where_str->s)
-	 * dereferences ->s. All current callers go through *_init_where which
-	 * allocates, but this prevents a future regression. */
-	if ((where_str->s == NULL || ZSTR_LEN(where_str->s) == 0)
-	    && zend_hash_num_elements(Z_ARRVAL_P(where)) > 0) {
-		smart_str_appends(where_str, " WHERE ");
-	}
-	ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(where), id, key, obj) {
-		if (Z_TYPE_P(obj) == IS_ARRAY) {
-			value = zend_hash_index_find(Z_ARRVAL_P(obj), 0);
-			ops = zend_hash_index_find(Z_ARRVAL_P(obj), 1);
-			condition = zend_hash_index_find(Z_ARRVAL_P(obj), 2);
-			other = zend_hash_index_find(Z_ARRVAL_P(obj), 3);
-			if (value == NULL) {
-				/* [GENE_FIX:2026-04-27] Must null-terminate via smart_str_0
-				 * before bailing; callers pass where_str.s->val to %s. */
-				smart_str_0(where_str);
-				return;
-			}
-	        if (key) {
-		    	if (pre) {
-		    		if (condition && Z_TYPE_P(condition) == IS_STRING) {
-		    			smart_str_appends(where_str, " ");
-		    			smart_str_appends(where_str, Z_STRVAL_P(condition));
-		    			smart_str_appends(where_str, " ");
-		    		} else {
-		    			smart_str_appends(where_str, " and ");
-		    		}
-		    	} else {
-		    		pre = 1;
-		    	}
-	        	if (other && Z_TYPE_P(other) == IS_STRING) {
-	        		if (strcmp("(", Z_STRVAL_P(other)) == 0) {
-	        			smart_str_appends(where_str, Z_STRVAL_P(other));
-	        		}
-	        	}
-	        	gene_quote_identifier(where_str, ZSTR_VAL(key), ZSTR_LEN(key), oq, cq);
-		        if (ops && Z_TYPE_P(ops) == IS_STRING) {
-		        	if (strcmp("in", Z_STRVAL_P(ops)) == 0) {
-		        		if (Z_TYPE_P(value) == IS_ARRAY) {
-		        			pre = 0;
-		        			smart_str_appends(where_str, " in(");
-		        			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), tmp) {
-		        				if (pre) {
-		        					smart_str_appends(where_str, ",?");
-		        				} else {
-		        					smart_str_appends(where_str, "?");
-		        					pre = 1;
-		        				}
-				    	    	add_next_index_zval(field_value, tmp);
-				    	    	Z_TRY_ADDREF_P(tmp);
-		        			} ZEND_HASH_FOREACH_END();
-		            		smart_str_appends(where_str, ")");
-		        		} else {
-		        			smart_str_appends(where_str, " in(?)");
-			    	    	add_next_index_zval(field_value, value);
-			    	    	Z_TRY_ADDREF_P(value);
-		        		}
-		        	} else {
-		    			smart_str_appends(where_str, " ");
-		    			smart_str_appends(where_str, Z_STRVAL_P(ops));
-		    			smart_str_appends(where_str, " ?");
-		    	    	add_next_index_zval(field_value, value);
-		    	    	Z_TRY_ADDREF_P(value);
-		        	}
-		        } else {
-		        	smart_str_appends(where_str, " = ?");
-			    	add_next_index_zval(field_value, value);
-			    	Z_TRY_ADDREF_P(value);
-		        }
-	        } else {
-		    	if (pre) {
-		    		if (condition && Z_TYPE_P(condition) == IS_STRING) {
-		    			smart_str_appends(where_str, " ");
-		    			smart_str_appends(where_str, Z_STRVAL_P(condition));
-		    			smart_str_appends(where_str, " ");
-		    		} else {
-		    			smart_str_appends(where_str, " and ");
-		    		}
-		    	} else {
-		    		pre = 1;
-		    	}
-	        	if (other && Z_TYPE_P(other) == IS_STRING) {
-	        		if (strcmp("(", Z_STRVAL_P(other)) == 0) {
-	        			smart_str_appends(where_str, Z_STRVAL_P(other));
-	        		}
-	        	}
-        		if (Z_TYPE_P(value) == IS_ARRAY) {
-        			ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), tmp) {
-		    	    	add_next_index_zval(field_value, tmp);
-		    	    	Z_TRY_ADDREF_P(tmp);
-        			} ZEND_HASH_FOREACH_END();
-        		} else {
-	    	    	add_next_index_zval(field_value, value);
-	    	    	Z_TRY_ADDREF_P(value);
-        		}
-		    	smart_str_appends(where_str, Z_STRVAL_P(ops));
-	        }
-        	if (other && Z_TYPE_P(other) == IS_STRING) {
-        		if (strcmp(")", Z_STRVAL_P(other)) == 0) {
-        			smart_str_appends(where_str, Z_STRVAL_P(other));
-        		}
-        	}
-		} else {
-	        if (key) {
-	        	if (obj && Z_TYPE_P(obj) == IS_STRING) {
-	        		if (strcmp("(", Z_STRVAL_P(obj)) == 0) {
-				    	if (pre) {
-				    		smart_str_appends(where_str, " and ");
-				    	} else {
-				    		pre = 1;
-				    	}
-	        			smart_str_appends(where_str, Z_STRVAL_P(obj));
-	        		} else if (strcmp(")", Z_STRVAL_P(obj)) == 0) {
-	        			smart_str_appends(where_str, Z_STRVAL_P(obj));
-	        		} else {
-	    		    	if (pre) {
-	    		    		smart_str_appends(where_str, " and ");
-	    		    	} else {
-	    		    		pre = 1;
-	    		    	}
-	    	        	gene_quote_identifier(where_str, ZSTR_VAL(key), ZSTR_LEN(key), oq, cq);
-	    		        smart_str_appends(where_str, " = ?");
-	    		    	add_next_index_zval(field_value, obj);
-	    		    	Z_TRY_ADDREF_P(obj);
-	        		}
-	        	} else {
-    		    	if (pre) {
-    		    		smart_str_appends(where_str, " and ");
-    		    	} else {
-    		    		pre = 1;
-    		    	}
-    	        	gene_quote_identifier(where_str, ZSTR_VAL(key), ZSTR_LEN(key), oq, cq);
-    		        smart_str_appends(where_str, " = ?");
-    		    	add_next_index_zval(field_value, obj);
-    		    	Z_TRY_ADDREF_P(obj);
-	        	}
-	        } else {
-	        	if (obj && Z_TYPE_P(obj) == IS_STRING) {
-	        		if (strcmp("(", Z_STRVAL_P(obj)) == 0) {
-				    	if (pre) {
-				    		smart_str_appends(where_str, " and ");
-				    	} else {
-				    		pre = 1;
-				    	}
-	        			smart_str_appends(where_str, Z_STRVAL_P(obj));
-	        		} else if (strcmp(")", Z_STRVAL_P(obj)) == 0) {
-	        			smart_str_appends(where_str, Z_STRVAL_P(obj));
-	        		} else {
-				    	if (pre) {
-				    		smart_str_appends(where_str, " and ");
-				    	} else {
-				    		pre = 1;
-				    	}
-				    	smart_str_appends(where_str, Z_STRVAL_P(obj));
-	        		}
-	        	}
-	        }
-		}
+bool gene_db_batch_valid(zval *rows, zval **first)
+{
+    zval *row;
+    if (!rows || Z_TYPE_P(rows) != IS_ARRAY || !zend_hash_num_elements(Z_ARRVAL_P(rows))) return false;
+    ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(rows), row) {
+        zend_string *key;
+        zend_ulong idx;
+        if (Z_TYPE_P(row) != IS_ARRAY || !zend_hash_num_elements(Z_ARRVAL_P(row))) return false;
+        if (!*first) { *first = row; continue; }
+        if (zend_hash_num_elements(Z_ARRVAL_P(row)) != zend_hash_num_elements(Z_ARRVAL_P(*first))) return false;
+        ZEND_HASH_FOREACH_KEY(Z_ARRVAL_P(*first), idx, key) {
+            if (!(key ? zend_hash_exists(Z_ARRVAL_P(row), key) : zend_hash_index_exists(Z_ARRVAL_P(row), idx))) return false;
+        } ZEND_HASH_FOREACH_END();
     } ZEND_HASH_FOREACH_END();
-    smart_str_0(where_str);
+    return true;
 }
 
+bool gene_db_retry_read(zval *pdo, const char *sql)
+{
+    zval tx;
+    bool ok;
+    while (*sql && isspace((unsigned char)*sql)) sql++;
+    if (strncasecmp(sql, "select", 6) || !isspace((unsigned char)sql[6]) || strpbrk(sql, ";@(/")) return false;
+    for (const char *p = sql; *p; p++) {
+        if (!strncasecmp(p, "for", 3) || !strncasecmp(p, "into", 4) || !strncasecmp(p, "lock", 4)) return false;
+    }
+    gene_pdo_in_transaction(pdo, &tx);
+    ok = !EG(exception) && Z_TYPE(tx) == IS_FALSE;
+    zval_ptr_dtor(&tx);
+    return ok;
+}
+
+static void gene_push_bind(zval *params, zval *v)
+{
+    Z_TRY_ADDREF_P(v);
+    add_next_index_zval(params, v);
+}
+
+bool gene_db_in_fragment(smart_str *out, const char *s, size_t len, zval *fields, zval *params)
+{
+    const char *p = s;
+    zval *v;
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (!*p || strlen(s) != len) goto invalid;
+    if (!out->s || !ZSTR_LEN(out->s)) smart_str_appends(out, " WHERE ");
+    if (!fields || Z_TYPE_P(fields) != IS_ARRAY) {
+        smart_str_appends(out, s);
+        if (fields) gene_push_bind(params, fields);
+        return true;
+    }
+    if (!zend_hash_num_elements(Z_ARRVAL_P(fields))) goto invalid;
+    for (; *p; ++p) {
+        const char *q;
+        bool comma = false;
+        if ((p != s && (isalnum((unsigned char)p[-1]) || p[-1] == '_')) || strncasecmp(p, "in", 2)) continue;
+        q = p + 2;
+        while (isspace((unsigned char)*q)) q++;
+        if (*q++ != '(') continue;
+        while (isspace((unsigned char)*q)) q++;
+        if (*q++ != '?') continue;
+        while (isspace((unsigned char)*q)) q++;
+        if (*q != ')') continue;
+        smart_str_appendl(out, s, p-s);
+        smart_str_appends(out, "in(");
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(fields), v) {
+            smart_str_appends(out, comma ? ",?" : "?");
+            comma = true;
+            gene_push_bind(params, v);
+        } ZEND_HASH_FOREACH_END();
+        smart_str_appends(out, q);
+        return true;
+    }
+invalid:
+    zend_value_error("Expected a nonempty IN fragment and a nonempty list for IN(?)");
+    return false;
+}
+
+static const char *gene_where_token(zval *arg, bool connector)
+{
+    static const char *allowed[] = {"and", "or", "=", "!=", "<>", "<", ">", "<=", ">=", "like", "not like", "in", "not in", "is null", "is not null"};
+    char token[16];
+    size_t n = 0;
+    bool space = false;
+    if (!arg) return connector ? "and" : "=";
+    if (Z_TYPE_P(arg) != IS_STRING) return NULL;
+    for (size_t i = 0; i < Z_STRLEN_P(arg); i++) {
+        unsigned char c = Z_STRVAL_P(arg)[i];
+        if (isspace(c)) { space = n != 0; continue; }
+        if (!c || n + space >= sizeof(token)-1) return NULL;
+        if (space) token[n++] = ' ';
+        space = false;
+        token[n++] = (char)tolower(c);
+    }
+    token[n] = 0;
+    for (size_t i = connector ? 0 : 2; i < (connector ? 2 : sizeof(allowed)/sizeof(*allowed)); i++) {
+        if (!strcmp(token, allowed[i])) return allowed[i];
+    }
+    return NULL;
+}
+
+void makeWhere(char oq, char cq, smart_str *where_str, zval *where, zval *field_value)
+{
+    zval *obj, binds, *v;
+    zend_string *key;
+    smart_str part = {0};
+    bool pre = false;
+    array_init(&binds);
+    ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(where), key, obj) {
+        zval *value = obj, *group = NULL;
+        const char *op = "=", *join = "and";
+        bool list;
+        ZVAL_DEREF(value);
+        if (Z_TYPE_P(value) == IS_ARRAY) {
+            HashTable *a = Z_ARRVAL_P(value);
+            value = zend_hash_index_find(a, 0);
+            op = gene_where_token(zend_hash_index_find(a, 1), false);
+            join = gene_where_token(zend_hash_index_find(a, 2), true);
+            group = zend_hash_index_find(a, 3);
+            if (!key || !value || !op || !join || (group && (Z_TYPE_P(group) != IS_STRING ||
+                !(zend_string_equals_literal(Z_STR_P(group), "(") || zend_string_equals_literal(Z_STR_P(group), ")"))))) goto invalid;
+            ZVAL_DEREF(value);
+        }
+        if (!key && Z_TYPE_P(obj) == IS_STRING && zend_string_equals_literal(Z_STR_P(obj), ")")) {
+            smart_str_appendc(&part, ')');
+            continue;
+        }
+        if (pre) smart_str_append_printf(&part, " %s ", join);
+        if (!key) {
+            if (Z_TYPE_P(obj) != IS_STRING) goto invalid;
+            smart_str_append(&part, Z_STR_P(obj));
+            pre = !zend_string_equals_literal(Z_STR_P(obj), "(");
+            continue;
+        }
+        pre = true;
+        if (group && *Z_STRVAL_P(group) == '(') smart_str_appendc(&part, '(');
+        gene_quote_identifier(&part, ZSTR_VAL(key), ZSTR_LEN(key), oq, cq);
+        smart_str_append_printf(&part, " %s", op);
+        list = !strcmp(op, "in") || !strcmp(op, "not in");
+        if (list && Z_TYPE_P(value) == IS_ARRAY) {
+            bool comma = false;
+            if (!zend_hash_num_elements(Z_ARRVAL_P(value))) goto invalid;
+            smart_str_appendc(&part, '(');
+            ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(value), v) {
+                smart_str_appends(&part, comma ? ",?" : "?");
+                comma = true;
+                gene_push_bind(&binds, v);
+            } ZEND_HASH_FOREACH_END();
+            smart_str_appendc(&part, ')');
+        } else if (strcmp(op, "is null") && strcmp(op, "is not null")) {
+            if (Z_TYPE_P(value) == IS_ARRAY) goto invalid;
+            smart_str_appends(&part, list ? "(?)" : " ?");
+            gene_push_bind(&binds, value);
+        }
+        if (group && *Z_STRVAL_P(group) == ')') smart_str_appendc(&part, ')');
+    } ZEND_HASH_FOREACH_END();
+    if (part.s) {
+        if (!where_str->s || !ZSTR_LEN(where_str->s)) smart_str_appends(where_str, " WHERE ");
+        smart_str_append(where_str, part.s);
+        SEPARATE_ARRAY(field_value);
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(binds), v) { gene_push_bind(field_value, v); } ZEND_HASH_FOREACH_END();
+    }
+    goto done;
+invalid:
+    zend_value_error("Invalid array where value, operator or connector");
+done:
+    smart_str_free(&part);
+    zval_ptr_dtor(&binds);
+    smart_str_0(where_str);
+}
 
 bool checkPdoError(zend_object *ex) {
 	zval *msg;

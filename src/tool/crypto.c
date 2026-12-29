@@ -224,6 +224,13 @@ static int gene_hash_equals(zend_string *a, zend_string *b) {
 }
 
 /* {{{ proto static string Gene\Crypto::hmacToken(array $payload, string $secret [, int $ttl = 0]) */
+static zend_string *gene_token_mac(zend_string *body, zend_string *secret) {
+	zend_string *input = zend_string_concat2(ZEND_STRL("gene:tok\0"), ZSTR_VAL(body), ZSTR_LEN(body));
+	zend_string *mac = gene_hmac_sha256_raw(input, secret);
+	zend_string_release(input);
+	return mac;
+}
+
 PHP_METHOD(gene_crypto, hmacToken) {
 	zval *payload;
 	zend_string *secret, *json_s, *body_b64, *sig_raw, *sig_b64;
@@ -252,7 +259,7 @@ PHP_METHOD(gene_crypto, hmacToken) {
 		RETURN_THROWS();
 	}
 	gene_b64url_from_b64(body_b64);
-	sig_raw = gene_hmac_sha256_raw(body_b64, secret);
+	sig_raw = gene_token_mac(body_b64, secret);
 	if (!sig_raw) {
 		zend_string_release(body_b64);
 		RETURN_THROWS();
@@ -309,7 +316,7 @@ PHP_METHOD(gene_crypto, hmacVerify) {
 	}
 	body = zend_string_init(ZSTR_VAL(token), body_len, 0);
 	sig_part = zend_string_init(dot + 1, sig_len, 0);
-	expect = gene_hmac_sha256_raw(body, secret);
+	expect = gene_token_mac(body, secret);
 	if (!expect) {
 		zend_string_release(body);
 		zend_string_release(sig_part);
@@ -391,7 +398,12 @@ PHP_METHOD(gene_crypto, hmacVerify) {
 				RETURN_THROWS();
 			}
 		}
-		if (exp && (Z_TYPE_P(exp) == IS_LONG || Z_TYPE_P(exp) == IS_DOUBLE)) {
+		if (exp && Z_TYPE_P(exp) != IS_LONG && Z_TYPE_P(exp) != IS_DOUBLE) {
+			zval_ptr_dtor(&decoded);
+			zend_throw_exception_ex(NULL, 0, "invalid token expiration");
+			RETURN_THROWS();
+		}
+		if (exp) {
 			zend_long exp_ts = (Z_TYPE_P(exp) == IS_LONG) ? Z_LVAL_P(exp) : (zend_long)Z_DVAL_P(exp);
 			if (exp_ts > 0 && now > exp_ts + leeway) {
 				zval_ptr_dtor(&decoded);

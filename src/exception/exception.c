@@ -96,7 +96,7 @@ static void gene_html_escape(const char *input, zval *retval) /*{{{*/
 {
     zend_function *fn = zend_hash_str_find_ptr(CG(function_table), ZEND_STRL("htmlspecialchars"));
     ZVAL_UNDEF(retval);
-    if (UNEXPECTED(!fn)) { ZVAL_STRING(retval, input); return; }
+    if (UNEXPECTED(!fn)) { ZVAL_EMPTY_STRING(retval); return; }
     zval zv_input, zv_flags, zv_encoding;
     ZVAL_STRING(&zv_input, input);
     ZVAL_LONG(&zv_flags, 3 /* ENT_QUOTES */);
@@ -373,6 +373,11 @@ PHP_METHOD(gene_exception, doError) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "lS|Slz", &code, &msg, &file, &line, &params) == FAILURE) {
 		RETURN_NULL();
 	}
+	if (!(EG(error_reporting) & code)) RETURN_TRUE;
+	if (code == E_DEPRECATED || code == E_USER_DEPRECATED) {
+		php_log_err(ZSTR_VAL(msg));
+		RETURN_TRUE;
+	}
 	gene_trigger_error(code, "%s", ZSTR_VAL(msg));
 }
 /* }}} */
@@ -395,11 +400,11 @@ void showCode(zval *file, zval *line) {
 			for (; start < end; start++) {
 				ele = zend_hash_index_find(Z_ARRVAL(codes), start);
 				if (!ele || Z_TYPE_P(ele) != IS_STRING) continue;
-				if (start + 1 == Z_LVAL_P(line)) {
-					length = spprintf(&out, 0, HTML_EXCEPTION_CODE_LINE, Z_STRVAL_P(ele));
-				} else {
-					length = spprintf(&out, 0, HTML_EXCEPTION_CODE, Z_STRVAL_P(ele));
-				}
+				zval escaped;
+				gene_html_escape(Z_STRVAL_P(ele), &escaped);
+				length = spprintf(&out, 0, start + 1 == Z_LVAL_P(line) ? HTML_EXCEPTION_CODE_LINE : HTML_EXCEPTION_CODE,
+					Z_TYPE(escaped) == IS_STRING ? Z_STRVAL(escaped) : "");
+				zval_ptr_dtor(&escaped);
 				PHPWRITE(out, length);
 				efree(out);
 				out = NULL;
@@ -459,18 +464,14 @@ void showTrace(zval *ex) {
 				PHPWRITE("<td>", 4);
 				if (args != NULL && Z_TYPE_P(args) == IS_ARRAY) {
 					ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(args), arg) {
-						zval export,type,esc_export,esc_type;
+						zval type, esc_type;
 						gene_file_gettype(arg, &type);
-						gene_file_var_export(arg, &export);
-						gene_html_escape(Z_TYPE(export) == IS_STRING ? Z_STRVAL(export) : "", &esc_export);
 						gene_html_escape(Z_TYPE(type) == IS_STRING ? Z_STRVAL(type) : "", &esc_type);
-						length = spprintf(&out, 0, HTML_EXCEPTION_TABLE_TD_SPAN, Z_TYPE(esc_export) == IS_STRING ? Z_STRVAL(esc_export) : "", Z_TYPE(esc_type) == IS_STRING ? Z_STRVAL(esc_type) : "");
+						length = spprintf(&out, 0, HTML_EXCEPTION_TABLE_TD_SPAN, "", Z_TYPE(esc_type) == IS_STRING ? Z_STRVAL(esc_type) : "");
 						PHPWRITE(out, length);
 						efree(out);
 						out = NULL;
-						zval_ptr_dtor(&export);
 						zval_ptr_dtor(&type);
-						zval_ptr_dtor(&esc_export);
 						zval_ptr_dtor(&esc_type);
 					}ZEND_HASH_FOREACH_END();
 				}
@@ -487,6 +488,10 @@ void showTrace(zval *ex) {
 PHP_METHOD(gene_exception, doException) {
 	zval *ex = NULL;
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "z", &ex) == FAILURE) {
+		RETURN_NULL();
+	}
+	if (GENE_G(run_environment) != 0) {
+		PHPWRITE("Internal Server Error", sizeof("Internal Server Error") - 1);
 		RETURN_NULL();
 	}
 	char *out = NULL;

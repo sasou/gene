@@ -233,6 +233,9 @@ static int gene_response_host_listed(const char *host, size_t len)
 static char *gene_response_redirect_target(char *url)
 {
 	const char *s = url, *h, *e;
+	for (e = url; *e; ++e) {
+		if ((unsigned char)*e < 32 || *e == 127) return "/";
+	}
 	if (!GENE_G(redirect_hosts) || !*GENE_G(redirect_hosts)) return url;
 	while (*s && (unsigned char)*s <= 0x20) s++;
 	if ((s[0] == '/' || s[0] == '\\') && (s[1] == '/' || s[1] == '\\')) {
@@ -500,7 +503,7 @@ PHP_METHOD(gene_response, redirect) {
 	zend_string *url;
 	zend_long code = 302;
 
-	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|l", &url, &code) == FAILURE) {
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "P|l", &url, &code) == FAILURE) {
 		return;
 	}
 
@@ -513,7 +516,7 @@ PHP_METHOD(gene_response, redirect) {
 static zend_string *gene_response_js_url(zend_string *url)
 {
 	zval z;
-	if (gene_view_url_allowed(ZSTR_VAL(url), ZSTR_LEN(url))) {
+	if (!memchr(ZSTR_VAL(url), 0, ZSTR_LEN(url)) && gene_view_url_allowed(ZSTR_VAL(url), ZSTR_LEN(url))) {
 		char *target = gene_response_redirect_target(ZSTR_VAL(url));
 		if (target == ZSTR_VAL(url)) {
 			ZVAL_STR(&z, url);
@@ -650,7 +653,8 @@ PHP_METHOD(gene_response, data) {
 PHP_METHOD(gene_response, json) {
 	zval *data = NULL;
 	char *callback = NULL;
-	zend_long code = 256;
+	zend_bool secure = INI_BOOL("gene.json_secure");
+	zend_long code = 256 | (secure ? 3 : 0); /* HEX_TAG | HEX_AMP */
     zend_long callback_len = 0;
     smart_str jbuf = {0};
 
@@ -666,7 +670,10 @@ PHP_METHOD(gene_response, json) {
 	if (!GENE_G(jsonp_enabled) || !gene_jsonp_valid(callback, (size_t)callback_len)) {
 		callback_len = 0;
 	}
-	if (callback_len) {
+	if (!callback_len && secure) {
+		gene_response_set_header("Content-Type", "application/json; charset=UTF-8");
+		gene_response_set_header("X-Content-Type-Options", "nosniff");
+	} else if (callback_len) {
 		gene_response_set_header("Content-Type", "application/javascript; charset=UTF-8");
 		gene_response_set_header("X-Content-Type-Options", "nosniff");
 	}
@@ -843,7 +850,7 @@ PHP_METHOD(gene_response, sendFile) {
 	zend_string *file;
 	zend_long offset = 0, length = 0;
 
-	if (zend_parse_parameters(ZEND_NUM_ARGS(), "S|ll", &file, &offset, &length) == FAILURE) {
+	if (zend_parse_parameters(ZEND_NUM_ARGS(), "P|ll", &file, &offset, &length) == FAILURE) {
 		return;
 	}
 	if (offset < 0 || length < 0) {
@@ -1035,6 +1042,10 @@ PHP_METHOD(gene_response, sseEvent) {
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "Sz", &event, &data) == FAILURE) {
 		return;
 	}
+	if (memchr(ZSTR_VAL(event), '\r', ZSTR_LEN(event)) || memchr(ZSTR_VAL(event), '\n', ZSTR_LEN(event))) {
+		zend_argument_value_error(1, "must not contain CR or LF");
+		RETURN_THROWS();
+	}
 	if (Z_TYPE_P(data) == IS_STRING) {
 		payload = Z_STR_P(data);
 	} else if (Z_TYPE_P(data) == IS_ARRAY || Z_TYPE_P(data) == IS_OBJECT) {
@@ -1056,23 +1067,14 @@ PHP_METHOD(gene_response, sseEvent) {
 	{
 		const char *p = ZSTR_VAL(payload);
 		const char *end = p + ZSTR_LEN(payload);
-		const char *nl;
-		while (p < end) {
-			nl = memchr(p, '\n', (size_t)(end - p));
+		for (;;) {
+			const char *start = p;
+			while (p < end && *p != '\r' && *p != '\n') ++p;
 			smart_str_appends(&buf, "data: ");
-			if (nl) {
-				size_t n = (size_t)(nl - p);
-				if (n && p[n - 1] == '\r') {
-					n--;
-				}
-				smart_str_appendl(&buf, p, n);
-				smart_str_appendc(&buf, '\n');
-				p = nl + 1;
-			} else {
-				smart_str_appendl(&buf, p, (size_t)(end - p));
-				smart_str_appendc(&buf, '\n');
-				break;
-			}
+			smart_str_appendl(&buf, start, p - start);
+			smart_str_appendc(&buf, '\n');
+			if (p == end) break;
+			if (*p++ == '\r' && p < end && *p == '\n') ++p;
 		}
 	}
 	smart_str_appendc(&buf, '\n');
@@ -1268,7 +1270,12 @@ const zend_function_entry gene_response_methods[] = {
 /*
  * {{{ GENE_MINIT_FUNCTION
  */
+PHP_INI_BEGIN()
+	PHP_INI_ENTRY("gene.json_secure", "1", PHP_INI_ALL, NULL)
+PHP_INI_END()
+
 GENE_MINIT_FUNCTION(response) {
+	REGISTER_INI_ENTRIES();
 	zend_class_entry gene_response;
 	GENE_INIT_CLASS_ENTRY(gene_response, "Gene_Response", "Gene\\Response", gene_response_methods);
 	gene_response_ce = zend_register_internal_class(&gene_response);

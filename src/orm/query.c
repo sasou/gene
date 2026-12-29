@@ -275,6 +275,10 @@ static int gene_orm_query_apply(zval *self, zval *db, int mode, zval *data,
 	case GENE_ORM_Q_DELETE:
 	case GENE_ORM_Q_INCREMENT:
 	case GENE_ORM_Q_DECREMENT: {
+        if (zend_is_true(zend_read_property(gene_orm_query_ce, gene_strip_obj(self), ZEND_STRL("hasVersionKeys"), 1, NULL))) {
+            php_error_docref(NULL, E_WARNING, "Query writes do not invalidate versionKeys; use Model writes or invalidate manually");
+            if (EG(exception)) return FAILURE;
+        }
 		ZVAL_STR_COPY(&args[0], Z_STR_P(table_zv));
 		if (mode == GENE_ORM_Q_UPDATE) {
 			ZVAL_COPY(&args[1], data);
@@ -1036,7 +1040,7 @@ PHP_METHOD(gene_orm_query, where)
 				gene_strip_obj(self), ZEND_STRL(GENE_ORM_QUERY_PK), 1, NULL);
 			if (pk_zv && Z_TYPE_P(pk_zv) == IS_STRING && Z_STRLEN_P(pk_zv) > 0) {
 				smart_str frag = {0};
-				smart_str_appendl(&frag, Z_STRVAL_P(pk_zv), Z_STRLEN_P(pk_zv));
+				gene_orm_append_pk(&frag, gene_orm_query_db(self), Z_STR_P(pk_zv));
 				smart_str_appends(&frag, "=?");
 				smart_str_0(&frag);
 				zval t;
@@ -1942,7 +1946,8 @@ void gene_orm_query_register(void)
 
 	zend_declare_property_null(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_DB), ZEND_ACC_PROTECTED);
 	zend_declare_property_null(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_TABLE), ZEND_ACC_PROTECTED);
-	zend_declare_property_null(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_PK), ZEND_ACC_PROTECTED);
+	zend_declare_property_bool(gene_orm_query_ce, ZEND_STRL("hasVersionKeys"), 0, ZEND_ACC_PROTECTED);
+    zend_declare_property_null(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_PK), ZEND_ACC_PROTECTED);
 	zend_declare_property_null(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_FIELDS), ZEND_ACC_PROTECTED);
 	zend_declare_property_bool(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_DIRTY), 0, ZEND_ACC_PROTECTED);
 	zend_declare_property_null(gene_orm_query_ce, ZEND_STRL(GENE_ORM_QUERY_OPS), ZEND_ACC_PROTECTED);

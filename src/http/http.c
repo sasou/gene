@@ -328,8 +328,9 @@ static int gene_http_curl_setopt(zval *ch, const char *cname, size_t clen, zval 
 	if (gene_http_php_call("curl_setopt", sizeof("curl_setopt") - 1, 3, params, &ret) != SUCCESS) {
 		return FAILURE;
 	}
+	int ok = Z_TYPE(ret) == IS_TRUE;
 	zval_ptr_dtor(&ret);
-	return SUCCESS;
+	return ok ? SUCCESS : FAILURE;
 }
 
 static void gene_http_invoke_stream(zend_string *chunk) {
@@ -737,6 +738,33 @@ static void gene_http_apply_share(zval *ch) {
 		zend_clear_exception();
 	}
 	zval_ptr_dtor(&share);
+}
+
+static int gene_http_redirect_options(zval *ch, zval *opts, const char *method) {
+	zval *follow = gene_http_opt(Z_ARRVAL_P(opts), ZEND_STRL("follow"));
+	zval *limit = gene_http_opt(Z_ARRVAL_P(opts), ZEND_STRL("max_redirects"));
+	zend_long max = limit ? zval_get_long(limit) : 5;
+	zval protocols, enabled, count;
+	int ok;
+	ZVAL_BOOL(&enabled, max > 0 && (follow ? zend_is_true(follow) :
+		(!strcmp(method, "GET") || !strcmp(method, "HEAD"))));
+	ZVAL_LONG(&count, max > 0 ? max : 0);
+	if (gene_http_const(ZEND_STRL("CURLOPT_PROTOCOLS_STR"))) {
+		ZVAL_STRING(&protocols, "http,https");
+		ok = gene_http_curl_setopt(ch, ZEND_STRL("CURLOPT_PROTOCOLS_STR"), &protocols) == SUCCESS &&
+			gene_http_curl_setopt(ch, ZEND_STRL("CURLOPT_REDIR_PROTOCOLS_STR"), &protocols) == SUCCESS;
+		zval_ptr_dtor(&protocols);
+	} else {
+		ZVAL_LONG(&protocols, 3); /* CURLPROTO_HTTP | CURLPROTO_HTTPS */
+		ok = gene_http_curl_setopt(ch, ZEND_STRL("CURLOPT_PROTOCOLS"), &protocols) == SUCCESS &&
+			gene_http_curl_setopt(ch, ZEND_STRL("CURLOPT_REDIR_PROTOCOLS"), &protocols) == SUCCESS;
+	}
+	if (!ok || EG(exception) || gene_http_curl_setopt(ch, ZEND_STRL("CURLOPT_MAXREDIRS"), &count) != SUCCESS ||
+		gene_http_curl_setopt(ch, ZEND_STRL("CURLOPT_FOLLOWLOCATION"), &enabled) != SUCCESS) {
+		if (!EG(exception)) zend_throw_exception_ex(NULL, 0, "Cannot configure HTTP redirect policy");
+		return FAILURE;
+	}
+	return SUCCESS;
 }
 
 static int gene_http_ensure_curl(zval *ch_out) {
@@ -1440,8 +1468,10 @@ PHP_METHOD(gene_http, request) {
 				gene_http_invoke_stream_body(ctx, resp_body);
 			}
 		} else {
-			zval ch, zurlv, zto, zcto, zsslpeer, zsslhost, zfollow, zmaxr, zmethodv, zbodyv;
-			if (gene_http_ensure_curl(&ch) != SUCCESS) {
+			zval ch, zurlv, zto, zcto, zsslpeer, zsslhost, zmethodv, zbodyv;
+			ZVAL_UNDEF(&ch);
+			if (gene_http_ensure_curl(&ch) != SUCCESS || gene_http_redirect_options(&ch, opts, method) != SUCCESS) {
+				zval_ptr_dtor(&ch);
 				if (have_multipart_form) zval_ptr_dtor(&multipart_form);
 				if (own_body && body) zend_string_release(body);
 				if (owned_url) zend_string_release(owned_url);
@@ -1462,10 +1492,6 @@ PHP_METHOD(gene_http, request) {
 			gene_http_curl_setopt(&ch, ZEND_STRL("CURLOPT_SSL_VERIFYPEER"), &zsslpeer);
 			ZVAL_LONG(&zsslhost, ssl_verify ? 2 : 0);
 			gene_http_curl_setopt(&ch, ZEND_STRL("CURLOPT_SSL_VERIFYHOST"), &zsslhost);
-			ZVAL_TRUE(&zfollow);
-			gene_http_curl_setopt(&ch, ZEND_STRL("CURLOPT_FOLLOWLOCATION"), &zfollow);
-			ZVAL_LONG(&zmaxr, 5);
-			gene_http_curl_setopt(&ch, ZEND_STRL("CURLOPT_MAXREDIRS"), &zmaxr);
 
 			gene_http_build_curl_headers(zheaders, &curl_headers, auto_content_type);
 			gene_http_curl_setopt(&ch, ZEND_STRL("CURLOPT_HTTPHEADER"), &curl_headers);
@@ -1713,7 +1739,7 @@ static int gene_http_multi_prepare_easy(zval *opts, gene_http_mslot *s) {
 	zend_string *url;
 	char method_buf[16];
 	const char *method = "GET";
-	zval curl_headers, ztrue, zurlv, zto, zcto, zsslpeer, zsslhost, zfollow, zmaxr, zmethodv, zbodyv;
+	zval curl_headers, ztrue, zurlv, zto, zcto, zsslpeer, zsslhost, zmethodv, zbodyv;
 	zend_bool have_json = 0, ssl_verify = 1;
 	double timeout = 60.0, connect_timeout = 3.0;
 
@@ -1797,6 +1823,10 @@ static int gene_http_multi_prepare_easy(zval *opts, gene_http_mslot *s) {
 		return SUCCESS;
 	}
 	gene_http_apply_share(&s->ch);
+	if (gene_http_redirect_options(&s->ch, opts, method) != SUCCESS) {
+		gene_http_mslot_release_handles(s);
+		return FAILURE;
+	}
 
 	ZVAL_STR(&zurlv, url);
 	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_URL"), &zurlv);
@@ -1811,10 +1841,6 @@ static int gene_http_multi_prepare_easy(zval *opts, gene_http_mslot *s) {
 	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_SSL_VERIFYPEER"), &zsslpeer);
 	ZVAL_LONG(&zsslhost, ssl_verify ? 2 : 0);
 	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_SSL_VERIFYHOST"), &zsslhost);
-	ZVAL_TRUE(&zfollow);
-	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_FOLLOWLOCATION"), &zfollow);
-	ZVAL_LONG(&zmaxr, 5);
-	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_MAXREDIRS"), &zmaxr);
 	ZVAL_TRUE(&ztrue);
 	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_RETURNTRANSFER"), &ztrue);
 	gene_http_curl_setopt(&s->ch, ZEND_STRL("CURLOPT_HEADER"), &ztrue);

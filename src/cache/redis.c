@@ -358,9 +358,20 @@ void redis_get(zval *object, zval *key, zval *ret) {
 	}
 }
 
+static void gene_redis_write_failed(zval *self) {
+ zend_object *error = EG(exception);
+ EG(exception) = NULL;
+ gene_redis_reconnect(self);
+ if (EG(exception)) zend_clear_exception();
+ EG(exception) = error;
+}
 void redis_set(zval *object, zval *key, zval *ttl, zval *value, zval *ret) {
-	if (ttl && Z_LVAL_P(ttl) > 0) {
-		gene_redis_setEx(object, key, ttl, value, ret);
+ zend_long seconds = ttl ? zval_get_long(ttl) : 0;
+ if (EG(exception)) return;
+ if (seconds > 0) {
+  zval normalized;
+  ZVAL_LONG(&normalized, seconds);
+  gene_redis_setEx(object, key, &normalized, value, ret);
 	} else {
 		gene_redis_set(object, key, value, ret);
 	}
@@ -493,24 +504,19 @@ PHP_METHOD(gene_redis, set) {
 
 	if (ttl == NULL) {
 		config =  zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_CONFIG), 1, NULL);
-		ttl = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("ttl"));
+  if (config && Z_TYPE_P(config) == IS_ARRAY) ttl = zend_hash_str_find(Z_ARRVAL_P(config), ZEND_STRL("ttl"));
 	}
 	object = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_OBJ), 1, NULL);
 	if (object && Z_TYPE_P(object) == IS_OBJECT) {
-		if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT) {
+  if (Z_TYPE_P(value) == IS_ARRAY || Z_TYPE_P(value) == IS_OBJECT || (Z_TYPE_P(value) == IS_STRING && Z_STRLEN_P(value) >= 6 && !memcmp(Z_STRVAL_P(value), "GENE4:", 6))) {
 			serializer_handler = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_SERIALIZE), 1, NULL);
-			if (serializer_handler && Z_LVAL_P(serializer_handler) > 0) {
+   if (serializer_handler && Z_TYPE_P(serializer_handler) == IS_LONG && Z_LVAL_P(serializer_handler) > 0) {
 				zval ret_string;
 				if (serialize(value, &ret_string, serializer_handler) > 0) {
 					redis_set(object, key, ttl, &ret_string, return_value);
 					if (EG(exception)) {
 						if (checkError(EG(exception))) {
-							zend_clear_exception();
-							gene_redis_reconnect(self);
-							object = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_OBJ), 1, NULL);
-							if (object && Z_TYPE_P(object) == IS_OBJECT) {
-								redis_set(object, key, ttl, &ret_string, return_value);
-							}
+       gene_redis_write_failed(self);
 						}
 					}
 					zval_ptr_dtor(&ret_string);
@@ -522,12 +528,7 @@ PHP_METHOD(gene_redis, set) {
 		redis_set(object, key, ttl, value, return_value);
 		if (EG(exception)) {
 			if (checkError(EG(exception))) {
-				zend_clear_exception();
-				gene_redis_reconnect(self);
-				object = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_OBJ), 1, NULL);
-				if (object && Z_TYPE_P(object) == IS_OBJECT) {
-					redis_set(object, key, ttl, value, return_value);
-				}
+    gene_redis_write_failed(self);
 			}
 		}
 		return;
@@ -551,6 +552,13 @@ PHP_METHOD(gene_redis, __call) {
 		gene_factory_call(object, method, methodlen, params, &ret);
 		if (EG(exception)) {
 			if (checkError(EG(exception))) {
+    if (!((methodlen == 3 && !zend_binary_strcasecmp(method, 3, "ttl", 3)) ||
+          (methodlen == 4 && !zend_binary_strcasecmp(method, 4, "hget", 4)) ||
+          (methodlen == 6 && !zend_binary_strcasecmp(method, 6, "exists", 6)))) {
+     if (!Z_ISUNDEF(ret)) zval_ptr_dtor(&ret);
+     gene_redis_write_failed(self);
+     RETURN_THROWS();
+    }
 				zend_clear_exception();
 				/* Free any partial return value before retry */
 				if (!Z_ISUNDEF(ret)) { zval_ptr_dtor(&ret); ZVAL_UNDEF(&ret); }
@@ -673,8 +681,16 @@ static void gene_redis_eval(zval *self, const char *script, zend_string **sha_sl
 	}
 	if (*sha_slot) {
 		gene_redis_eval_call(object, "evalsha", sizeof("evalsha") - 1, *sha_slot, args, nkeys, retval);
-		if ((EG(exception) && gene_redis_ex_contains(EG(exception), "NOSCRIPT"))
-				|| (!EG(exception) && Z_TYPE_P(retval) == IS_FALSE)) {
+		bool missing = EG(exception) && gene_redis_ex_contains(EG(exception), "NOSCRIPT");
+		if (!EG(exception) && Z_TYPE_P(retval) == IS_FALSE) {
+			zval error;
+			ZVAL_UNDEF(&error);
+			gene_factory_call(object, "getLastError", sizeof("getLastError") - 1, NULL, &error);
+			missing = !EG(exception) && Z_TYPE(error) == IS_STRING && Z_STRLEN(error) >= 8
+				&& !memcmp(Z_STRVAL(error), "NOSCRIPT", 8);
+			zval_ptr_dtor(&error);
+		}
+		if (missing) {
 			if (EG(exception)) {
 				zend_clear_exception();
 			}
@@ -694,37 +710,7 @@ static void gene_redis_eval(zval *self, const char *script, zend_string **sha_sl
 		zend_string_release(src);
 	}
 	if (EG(exception) && checkError(EG(exception))) {
-		zend_clear_exception();
-		if (!Z_ISUNDEF_P(retval)) {
-			zval_ptr_dtor(retval);
-			ZVAL_UNDEF(retval);
-		}
-		gene_redis_reconnect(self);
-		object = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_OBJ), 1, NULL);
-		if (object && Z_TYPE_P(object) == IS_OBJECT) {
-			if (*sha_slot) {
-				gene_redis_eval_call(object, "evalsha", sizeof("evalsha") - 1, *sha_slot, args, nkeys, retval);
-				if ((EG(exception) && gene_redis_ex_contains(EG(exception), "NOSCRIPT"))
-						|| (!EG(exception) && Z_TYPE_P(retval) == IS_FALSE)) {
-					if (EG(exception)) {
-						zend_clear_exception();
-					}
-					if (!Z_ISUNDEF_P(retval)) {
-						zval_ptr_dtor(retval);
-						ZVAL_UNDEF(retval);
-					}
-					{
-						zend_string *src = zend_string_init(script, strlen(script), 0);
-						gene_redis_eval_call(object, "eval", sizeof("eval") - 1, src, args, nkeys, retval);
-						zend_string_release(src);
-					}
-				}
-			} else {
-				zend_string *src = zend_string_init(script, strlen(script), 0);
-				gene_redis_eval_call(object, "eval", sizeof("eval") - 1, src, args, nkeys, retval);
-				zend_string_release(src);
-			}
-		}
+  gene_redis_write_failed(self);
 	}
 }
 
@@ -846,16 +832,7 @@ PHP_METHOD(gene_redis, lock) {
 	if (object && Z_TYPE_P(object) == IS_OBJECT) {
 		gene_factory_call(object, "set", sizeof("set") - 1, &params, &ret);
 		if (EG(exception) && checkError(EG(exception))) {
-			zend_clear_exception();
-			if (!Z_ISUNDEF(ret)) {
-				zval_ptr_dtor(&ret);
-				ZVAL_UNDEF(&ret);
-			}
-			gene_redis_reconnect(self);
-			object = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_OBJ), 1, NULL);
-			if (object && Z_TYPE_P(object) == IS_OBJECT) {
-				gene_factory_call(object, "set", sizeof("set") - 1, &params, &ret);
-			}
+   gene_redis_write_failed(self);
 		}
 	}
 	zval_ptr_dtor(&params);
@@ -928,13 +905,7 @@ PHP_METHOD(gene_redis, del) {
 		ZVAL_UNDEF(&ret);
 		gene_factory_call(object, "del", sizeof("del") - 1, &params, &ret);
 		if (EG(exception) && checkError(EG(exception))) {
-			zend_clear_exception();
-			if (!Z_ISUNDEF(ret)) { zval_ptr_dtor(&ret); ZVAL_UNDEF(&ret); }
-			gene_redis_reconnect(self);
-			object = zend_read_property(gene_redis_ce, gene_strip_obj(self), ZEND_STRL(GENE_REDIS_OBJ), 1, NULL);
-			if (object && Z_TYPE_P(object) == IS_OBJECT) {
-				gene_factory_call(object, "del", sizeof("del") - 1, &params, &ret);
-			}
+   gene_redis_write_failed(self);
 		}
 		zval_ptr_dtor(&params);
 		RETURN_ZVAL(&ret, 1, 1);

@@ -1,6 +1,6 @@
 # Gene 扩展正确性与安全修复 —— V4
 
-> 状态：**候选**（未实施）
+> 状态：**A–E 已实施首轮修订，待跨环境验收**。下文证据为修订前记录。
 > 谱系：承接 [Performance-tuning-V3.closed.md](Performance-tuning-V3.closed.md)、[framework-review-2026-12.md](framework-review-2026-12.md)。后者已修复的项（两池巡检游标、`load_file` mtime 提交、`cache_easy` 所有权、`log_keep_open` 生命周期）本文不重复。
 > 依据：对 `src/` 全量 C 源码的静态审查，按模块分四组并行完成。证据级别：「已确认」表示读源码确认代码路径；「疑似」表示依赖调用方用法或运行时条件。**全部条目尚未编译复现**，实施前须先补 `audit/repro/` 或 `test/*Test.php` 用例。
 > 排除：根 `AGENTS.md`「行为约定」中有意写明的语义不列为缺陷；仅 V4-D13 作为「设计层面」风险列出。
@@ -155,4 +155,11 @@ V4-H7 置信度为「疑似」（需应用复用 secret），其余已确认。
 
 ## 7. 实施记录
 
-（待回填：每项提交哈希、回归用例、构建矩阵与验证结果。）
+2026-12-29：Windows PHP 8.2.36 x64 NTS 清理对象后构建，8.2.35 CLI 免部署加载，TestRunner 1273 通过、0 失败。另行通过：
+
+- `test/v4_db_regression.php`：见 `docs/db-v4.md`。D10、D13 保留既有契约；D9 Query 层告警不等于自动失效。
+- `test/cache_v4_regression.php`：见 `docs/cache-v4.md`。
+- `test/HttpToolV4Test.php`：见 `docs/http-tool-v4.md`，旧令牌需重新签发。
+- `test/v4_defense.php`：见 `docs/v4-defense.md`，Execute 默认关闭。
+
+尚未逐项独立复现或分提交；真实外部数据库、缓存服务、FPM/Swoole 和其他 ABI 未完成验收。

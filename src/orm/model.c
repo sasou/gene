@@ -181,6 +181,13 @@ static void gene_orm_ident_quotes(zval *db, char *oq, char *cq)
 	}
 }
 
+void gene_orm_append_pk(smart_str *buf, zval *db, zend_string *pk)
+{
+    char oq, cq;
+    gene_orm_ident_quotes(db, &oq, &cq);
+    gene_quote_identifier(buf, ZSTR_VAL(pk), ZSTR_LEN(pk), oq, cq);
+}
+
 /* Non-empty primary key in an attribute/payload array (NULL/UNDEF/''/0 count
  * as empty, matching the fill() hydration rule). */
 static zend_always_inline zval *gene_orm_pk_value(zval *attrs, zend_string *pk)
@@ -233,7 +240,7 @@ int gene_orm_apply_where(zval *db, zval *where, gene_orm_meta_t *meta, zend_bool
 	}
 
 	/* Scalar → primaryKey=? */
-	smart_str_appends(&buf, ZSTR_VAL(meta->primary_key));
+	gene_orm_append_pk(&buf, db, meta->primary_key);
 	smart_str_appends(&buf, "=?");
 	smart_str_0(&buf);
 	ZVAL_STR(&cond, buf.s);
@@ -264,6 +271,10 @@ static int gene_orm_new_query(zval *retval)
 		return FAILURE;
 	}
 	gene_orm_query_init(retval, db, meta.table, &meta.fields, meta.primary_key);
+    zval *keys = zend_read_static_property(ce, ZEND_STRL(GENE_ORM_VERSION_KEYS), 1);
+    if (keys && Z_TYPE_P(keys) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(keys))) {
+        zend_update_property_bool(gene_orm_query_ce, gene_strip_obj(retval), ZEND_STRL("hasVersionKeys"), 1);
+    }
 	zval_ptr_dtor(db); /* N1: query_init ZVAL_COPY'd the handle into a property */
 	gene_orm_meta_release(&meta);
 	return SUCCESS;
@@ -342,7 +353,7 @@ PHP_METHOD(gene_orm_model, find)
 	gene_orm_db_select(db, meta.table, &meta.fields);
 	if (UNEXPECTED(gene_orm_has_exception())) goto cleanup;
 
-	smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+	gene_orm_append_pk(&buf, db, meta.primary_key);
 	smart_str_appends(&buf, "=?");
 	smart_str_0(&buf);
 	ZVAL_STR(&args[0], buf.s);
@@ -821,7 +832,7 @@ PHP_METHOD(gene_orm_model, destroy)
 	zval_ptr_dtor(&retval);
 	if (UNEXPECTED(gene_orm_has_exception())) goto cleanup;
 
-	smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+	gene_orm_append_pk(&buf, db, meta.primary_key);
 	smart_str_appends(&buf, "=?");
 	smart_str_0(&buf);
 	ZVAL_STR(&args[0], buf.s);
@@ -892,7 +903,7 @@ PHP_METHOD(gene_orm_model, destroyAll)
 	zval_ptr_dtor(&retval);
 	if (UNEXPECTED(gene_orm_has_exception())) goto cleanup;
 
-	smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+	gene_orm_append_pk(&buf, db, meta.primary_key);
 	smart_str_appends(&buf, " in(?)");
 	smart_str_0(&buf);
 	ZVAL_STR(&args[0], buf.s);
@@ -961,7 +972,7 @@ PHP_METHOD(gene_orm_model, findMany)
 	gene_orm_db_select(db, meta.table, &meta.fields);
 	if (UNEXPECTED(gene_orm_has_exception())) goto cleanup;
 
-	smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+	gene_orm_append_pk(&buf, db, meta.primary_key);
 	smart_str_appends(&buf, " in(?)");
 	smart_str_0(&buf);
 	ZVAL_STR(&args[0], buf.s);
@@ -1065,6 +1076,9 @@ static zend_bool gene_orm_same_key_seq(HashTable *a, HashTable *b)
  * framework only warns beyond 5000 rows. */
 PHP_METHOD(gene_orm_model, createMany)
 {
+    zval ver_keys, ver_old;
+    ZVAL_UNDEF(&ver_keys);
+    ZVAL_UNDEF(&ver_old);
 	zval *rows = NULL, *row, *first = NULL;
 	uint32_t n;
 	gene_orm_meta_t meta;
@@ -1094,7 +1108,7 @@ PHP_METHOD(gene_orm_model, createMany)
 		} else if (!gene_orm_same_key_seq(Z_ARRVAL_P(first), Z_ARRVAL_P(row))) {
 			zend_throw_exception_ex(NULL, 0,
 				"Gene\\Orm\\Model::createMany() requires identical keys in the "
-				"same order for every row (batchInsert aligns VALUES by position)");
+				"same order for every row");
 			RETURN_LONG(0);
 		}
 	} ZEND_HASH_FOREACH_END();
@@ -1134,7 +1148,15 @@ PHP_METHOD(gene_orm_model, createMany)
 		RETVAL_LONG(v);
 	}
 
+    if (!EG(exception) && gene_orm_affected_zv(return_value) > 0 && gene_orm_version_keys(ce, &ver_keys)) {
+        ZEND_HASH_FOREACH_VAL(Z_ARRVAL(rows_copy), row) {
+            gene_orm_version_commit_write(db, &meta, &ver_keys, gene_orm_pk_value(row, meta.primary_key), row, &ver_old, 0, 1);
+            if (EG(exception)) break;
+        } ZEND_HASH_FOREACH_END();
+    }
 cleanup:
+    zval_ptr_dtor(&ver_keys);
+    zval_ptr_dtor(&ver_old);
 	gene_orm_db_reset(db);
 	zval_ptr_dtor(db); /* N1: owned copy from gene_orm_get_db() */
 	zval_ptr_dtor(&rows_copy);
@@ -1149,6 +1171,9 @@ cleanup:
  * ide-helper). Returns affected rows (0 when ignored). */
 PHP_METHOD(gene_orm_model, insertIgnore)
 {
+    zval ver_keys, ver_old;
+    ZVAL_UNDEF(&ver_keys);
+    ZVAL_UNDEF(&ver_old);
 	zval *data = NULL;
 	gene_orm_meta_t meta;
 	zend_class_entry *ce = gene_orm_called_ce();
@@ -1187,7 +1212,12 @@ PHP_METHOD(gene_orm_model, insertIgnore)
 		RETVAL_LONG(v);
 	}
 
+    if (!EG(exception) && gene_orm_affected_zv(return_value) > 0 && gene_orm_version_keys(ce, &ver_keys)) {
+        gene_orm_version_commit_write(db, &meta, &ver_keys, gene_orm_pk_value(&data_copy, meta.primary_key), &data_copy, &ver_old, 0, 1);
+    }
 cleanup:
+    zval_ptr_dtor(&ver_keys);
+    zval_ptr_dtor(&ver_old);
 	gene_orm_db_reset(db);
 	zval_ptr_dtor(db); /* N1: owned copy from gene_orm_get_db() */
 	zval_ptr_dtor(&data_copy);
@@ -1204,6 +1234,9 @@ cleanup:
  * matter. */
 PHP_METHOD(gene_orm_model, updateOrCreate)
 {
+    zval ver_keys, ver_old;
+    ZVAL_UNDEF(&ver_keys);
+    ZVAL_UNDEF(&ver_old);
 	zval *where = NULL, *data = NULL;
 	gene_orm_meta_t meta;
 	zend_class_entry *ce = gene_orm_called_ce();
@@ -1245,7 +1278,13 @@ PHP_METHOD(gene_orm_model, updateOrCreate)
 	ZVAL_COPY(&data_copy, data);
 	SEPARATE_ARRAY(&data_copy);
 
-	if (exists) {
+	gene_orm_version_keys(ce, &ver_keys);
+    if (exists) {
+        zend_bool overflow = 0;
+        if (!Z_ISUNDEF(ver_keys)) {
+            gene_orm_version_prefetch_where(db, &meta, &ver_keys, where, gene_orm_version_scan_limit(ce), &ver_old, &overflow);
+            if (EG(exception)) goto cleanup_data;
+        }
 		if (meta.timestamps) {
 			gene_orm_apply_timestamps(&data_copy, 0, &meta);
 		}
@@ -1274,8 +1313,12 @@ PHP_METHOD(gene_orm_model, updateOrCreate)
 		if (gene_orm_db_call(db, "affectedRows", 0, NULL, return_value) != SUCCESS) {
 			RETVAL_LONG(0);
 		}
-	} else {
-		/* carry assoc where attributes into the new row */
+        if (!EG(exception) && gene_orm_affected_zv(return_value) > 0) {
+            if (overflow) php_error_docref(NULL, E_WARNING, "updateOrCreate exceeded versionScanLimit; skipping versionKeys");
+            else gene_orm_version_commit_write(db, &meta, &ver_keys, NULL, &data_copy, &ver_old, 0, gene_orm_affected_zv(return_value));
+        }
+    } else {
+        /* carry assoc where attributes into the new row */
 		if (Z_TYPE_P(where) == IS_ARRAY) {
 			zend_string *k;
 			zend_ulong idx;
@@ -1313,11 +1356,14 @@ PHP_METHOD(gene_orm_model, updateOrCreate)
 				gene_orm_normalize_id(return_value);
 			}
 		}
-	}
+        if (!EG(exception)) gene_orm_version_commit_write(db, &meta, &ver_keys, return_value, &data_copy, &ver_old, 0, 1);
+    }
 
 cleanup_data:
 	zval_ptr_dtor(&data_copy);
 cleanup:
+    zval_ptr_dtor(&ver_keys);
+    zval_ptr_dtor(&ver_old);
 	if (!Z_ISUNDEF(row)) {
 		zval_ptr_dtor(&row);
 	}
@@ -1336,6 +1382,9 @@ cleanup:
  * $updatedAt is synced automatically when $timestamps is on (3.2). */
 PHP_METHOD(gene_orm_model, toggle)
 {
+    zval ver_keys, ver_old;
+    ZVAL_UNDEF(&ver_keys);
+    ZVAL_UNDEF(&ver_old);
 	zval *id = NULL, *values = NULL;
 	zend_string *field = NULL;
 	gene_orm_meta_t meta;
@@ -1385,7 +1434,7 @@ PHP_METHOD(gene_orm_model, toggle)
 	/* read current value */
 	gene_orm_db_select(db, meta.table, &meta.fields);
 	if (UNEXPECTED(gene_orm_has_exception())) { ZVAL_UNDEF(&row); goto cleanup; }
-	smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+	gene_orm_append_pk(&buf, db, meta.primary_key);
 	smart_str_appends(&buf, "=?");
 	smart_str_0(&buf);
 	ZVAL_STR(&args[0], buf.s);
@@ -1448,7 +1497,11 @@ PHP_METHOD(gene_orm_model, toggle)
 			}
 		}
 
-		ZVAL_STR_COPY(&args[0], meta.table);
+		if (gene_orm_version_keys(ce, &ver_keys)) {
+            gene_orm_version_prefetch(db, &meta, &ver_keys, id, 0, &ver_old);
+            if (EG(exception)) goto cleanup_arrays;
+        }
+        ZVAL_STR_COPY(&args[0], meta.table);
 		ZVAL_COPY(&args[1], &data_arr);
 		gene_orm_db_call(db, "update", 2, args, &retval);
 		zval_ptr_dtor(&args[0]);
@@ -1466,6 +1519,7 @@ PHP_METHOD(gene_orm_model, toggle)
 			RETVAL_LONG(0);
 		}
 
+        if (!EG(exception)) gene_orm_version_commit_write(db, &meta, &ver_keys, id, &data_arr, &ver_old, 0, gene_orm_affected_zv(return_value));
 cleanup_arrays:
 		zval_ptr_dtor(&data_arr);
 		zval_ptr_dtor(&where_arr);
@@ -1474,6 +1528,8 @@ cleanup_arrays:
 	}
 
 cleanup:
+    zval_ptr_dtor(&ver_keys);
+    zval_ptr_dtor(&ver_old);
 	if (!Z_ISUNDEF(row)) {
 		zval_ptr_dtor(&row);
 	}
@@ -1656,7 +1712,7 @@ PHP_METHOD(gene_orm_model, save)
 			goto cleanup;
 		}
 
-		smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+		gene_orm_append_pk(&buf, db, meta.primary_key);
 		smart_str_appends(&buf, "=?");
 		smart_str_0(&buf);
 		ZVAL_STR(&args[0], buf.s);
@@ -1812,7 +1868,7 @@ PHP_METHOD(gene_orm_model, delete)
 		zval_ptr_dtor(&retval);
 		if (UNEXPECTED(gene_orm_has_exception())) goto cleanup;
 
-		smart_str_appends(&buf, ZSTR_VAL(meta.primary_key));
+		gene_orm_append_pk(&buf, db, meta.primary_key);
 		smart_str_appends(&buf, "=?");
 		smart_str_0(&buf);
 		ZVAL_STR(&args[0], buf.s);

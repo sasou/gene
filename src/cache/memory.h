@@ -89,6 +89,7 @@ void gene_hash_destroy(HashTable *ht);
  * set (and its persistent key copies). Safe no-op when tracking is inactive. */
 void gene_cache_lru_destroy(void);
 void gene_memory_set(char *keyString, size_t keyString_len, zval *zvalue, zend_long validity);
+void gene_memory_cache_set(char *key, size_t len, zval *value, zend_long ttl);
 zval * gene_memory_get(char *keyString, size_t keyString_len);
 int gene_business_memory_get_copy(char *keyString, size_t keyString_len, zval *dst);
 /* [GENE_PERF:2026-04-19] gene_memory_get_quick collapsed to macro — it was an alias

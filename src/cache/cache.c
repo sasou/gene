@@ -27,7 +27,11 @@
 #include "zend_smart_str.h" /* for smart_str */
 
 #include "ext/standard/md5.h"
-
+#if PHP_VERSION_ID < 80400
+#include "ext/standard/php_mt_rand.h"
+#else
+#include "ext/random/php_random.h"
+#endif
 #include "../gene.h"
 #include "../cache/cache.h"
 #include "../common/common.h"
@@ -82,207 +86,7 @@
  static uint32_t gene_cache_version_field_count(zval *versionField, int include_top);
  static zend_always_inline void gene_cache_build_version_payload(zval *payload, zval *data, zval *version);
 
- static int gene_cache_can_fast_append_scalar(zval *element) /*{{{*/
- {
- 	if (element == NULL) {
- 		return 1;
- 	}
 
- 	switch (Z_TYPE_P(element)) {
- 		case IS_NULL:
- 		case IS_FALSE:
- 		case IS_TRUE:
- 		case IS_LONG:
- 		case IS_DOUBLE:
- 		case IS_STRING:
- 		case IS_OBJECT:
- 			return 1;
- 		default:
- 			return 0;
- 	}
- }/*}}}*/
-
- static int gene_cache_can_fast_build_key(zval *object, zval *args) /*{{{*/
- {
- 	zval *class = NULL, *method = NULL, *element = NULL;
-
- 	if (Z_TYPE_P(object) != IS_ARRAY) {
- 		return 0;
- 	}
-
- 	class = zend_hash_index_find(Z_ARRVAL_P(object), 0);
- 	method = zend_hash_index_find(Z_ARRVAL_P(object), 1);
- 	if (!class || !method || Z_TYPE_P(method) != IS_STRING) {
- 		return 0;
- 	}
-
- 	if (Z_TYPE_P(class) != IS_STRING && Z_TYPE_P(class) != IS_OBJECT) {
- 		return 0;
- 	}
-
- 	if (args != NULL && Z_TYPE_P(args) == IS_ARRAY) {
- 		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(args), element)
- 		{
- 			if (!gene_cache_can_fast_append_scalar(element)) {
- 				return 0;
- 			}
- 		}ZEND_HASH_FOREACH_END();
- 	}
-
- 	return 1;
- }/*}}}*/
-
- static void gene_cache_append_scalar_to_buf(char **p, zval *element) /*{{{*/
- {
- 	if (element == NULL) {
- 		return;
- 	}
-
- 	switch (Z_TYPE_P(element)) {
- 		case IS_STRING:
- 			memcpy(*p, Z_STRVAL_P(element), Z_STRLEN_P(element));
- 			*p += Z_STRLEN_P(element);
- 			return;
- 		case IS_LONG:
- 			*p += snprintf(*p, MAX_LENGTH_OF_LONG + 1, ZEND_LONG_FMT, Z_LVAL_P(element));
- 			return;
- 		case IS_DOUBLE:
- 			*p += snprintf(*p, MAX_LENGTH_OF_DOUBLE + 1, "%.*G", 14, Z_DVAL_P(element));
- 			return;
- 		case IS_TRUE:
- 			*(*p)++ = '1';
- 			return;
- 		case IS_FALSE:
- 		case IS_NULL:
- 			return;
- 		case IS_OBJECT: {
- 			zend_string *name = Z_OBJCE_P(element)->name;
- 			memcpy(*p, ZSTR_VAL(name), ZSTR_LEN(name));
- 			*p += ZSTR_LEN(name);
- 			return;
- 		}
- 		default:
- 			return;
- 	}
- }/*}}}*/
-
- static int gene_cache_try_build_simple_key(zval *sign, int type, zval *object, zval *args, zval *ttl, zval *retval, int hash_mode) /*{{{*/
- {
- 	char stack_buf[512];
- 	char *buf = stack_buf;
- 	char *p = buf;
- 	size_t content_len = 0;
- 	size_t total_needed = 0;
- 	int heap = 0;
- 	zval *class = NULL, *method = NULL, *element = NULL;
- 	size_t sign_len, prefix_len, hash_len;
- 	zend_string *result;
-
- 	if (!gene_cache_can_fast_build_key(object, args)) {
- 		return 0;
- 	}
-
- 	class = zend_hash_index_find(Z_ARRVAL_P(object), 0);
- 	method = zend_hash_index_find(Z_ARRVAL_P(object), 1);
-
- 	if (Z_TYPE_P(class) == IS_OBJECT) {
- 		total_needed += ZSTR_LEN(Z_OBJCE_P(class)->name);
- 	} else {
- 		total_needed += Z_STRLEN_P(class);
- 	}
- 	total_needed += 1 + Z_STRLEN_P(method);
-
- 	if (args != NULL && Z_TYPE_P(args) == IS_ARRAY) {
- 		total_needed += 1;
- 		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(args), element)
- 		{
- 			switch (Z_TYPE_P(element)) {
- 				case IS_STRING:
- 					total_needed += Z_STRLEN_P(element);
- 					break;
- 				case IS_LONG:
- 					/* [GENE_PERF:2026-05-04 #16] Use the Zend tight bound for
- 					 * LONG textual length (max digits + sign + NUL). Replaces
- 					 * the conservative 32-byte reservation; reduces heap
- 					 * fallbacks when args contain many longs. */
- 					total_needed += MAX_LENGTH_OF_LONG;
- 					break;
- 				case IS_DOUBLE:
- 					/* [GENE_PERF:2026-05-04 #16] Tight DOUBLE bound. */
- 					total_needed += MAX_LENGTH_OF_DOUBLE;
- 					break;
- 				case IS_OBJECT:
- 					total_needed += ZSTR_LEN(Z_OBJCE_P(element)->name);
- 					break;
- 				default:
- 					break;
- 			}
- 			total_needed += 1;
- 		}ZEND_HASH_FOREACH_END();
- 	}
-
- 	if (ttl != NULL && Z_TYPE_P(ttl) == IS_LONG) {
- 		total_needed += 1 + MAX_LENGTH_OF_LONG;
- 	}
-
- 	if (total_needed >= sizeof(stack_buf)) {
- 		buf = emalloc(total_needed + 1);
- 		p = buf;
- 		heap = 1;
- 	}
-
- 	if (Z_TYPE_P(class) == IS_OBJECT) {
- 		zend_string *class_name = Z_OBJCE_P(class)->name;
- 		memcpy(p, ZSTR_VAL(class_name), ZSTR_LEN(class_name));
- 		p += ZSTR_LEN(class_name);
- 	} else {
- 		memcpy(p, Z_STRVAL_P(class), Z_STRLEN_P(class));
- 		p += Z_STRLEN_P(class);
- 	}
-
- 	*p++ = '.';
- 	memcpy(p, Z_STRVAL_P(method), Z_STRLEN_P(method));
- 	p += Z_STRLEN_P(method);
-
- 	if (args != NULL && Z_TYPE_P(args) == IS_ARRAY) {
- 		*p++ = ':';
- 		ZEND_HASH_FOREACH_VAL(Z_ARRVAL_P(args), element)
- 		{
- 			gene_cache_append_scalar_to_buf(&p, element);
- 			*p++ = '-';
- 		}ZEND_HASH_FOREACH_END();
- 	}
-
- 	if (ttl != NULL && Z_TYPE_P(ttl) == IS_LONG) {
- 		*p++ = ':';
- 		p += snprintf(p, 32, ZEND_LONG_FMT, Z_LVAL_P(ttl));
- 	}
-
- 	*p = '\0';
- 	content_len = (size_t)(p - buf);
-
- 	sign_len = Z_STRLEN_P(sign);
- 	prefix_len = (type > 0) ? (sizeof(GENE_CACHE_TMP) - 1) : 0;
- 	hash_len = gene_hash_len(hash_mode, content_len);
- 	result = zend_string_alloc(sign_len + prefix_len + hash_len, 0);
-
- 	p = ZSTR_VAL(result);
- 	memcpy(p, Z_STRVAL_P(sign), sign_len);
- 	p += sign_len;
- 	if (type > 0) {
- 		memcpy(p, GENE_CACHE_TMP, sizeof(GENE_CACHE_TMP) - 1);
- 		p += sizeof(GENE_CACHE_TMP) - 1;
- 	}
- 	gene_hash_write(hash_mode, buf, content_len, p);
- 	ZSTR_VAL(result)[sign_len + prefix_len + hash_len] = '\0';
-
- 	if (heap) {
- 		efree(buf);
- 	}
-
- 	ZVAL_STR(retval, result);
- 	return 1;
- }/*}}}*/
 
 /* Direct-write hash helpers: write hash output directly into dst buffer,
  * avoiding intermediate zend_string + zval allocation. Return bytes written. */
@@ -558,40 +362,70 @@ void gene_apcu_del(zval *key, zval *retval) /*{{{*/
 	}
 }/*}}}*/
 
-/* hash_mode: 0=MD5 (default), 1=fast FNV-1a, 2=xxHash64, 3=FarmHash64, 4=MurmurHash3, 5=TurboHash32 */
+static void cache_segment(smart_str *buf, char type, const char *bytes, size_t len) {
+ smart_str_appendc(buf, type);
+ smart_str_append_long(buf, (zend_long)len);
+ smart_str_appendc(buf, ':');
+ smart_str_appendl(buf, bytes, len);
+}
+
+static void cache_argument(smart_str *buf, zval *value, unsigned depth) {
+ ZVAL_DEREF(value);
+ if (depth > 64) { zend_value_error("Cache arguments exceed 64 levels"); return; }
+ switch (Z_TYPE_P(value)) {
+  case IS_ARRAY: {
+   zend_ulong i;
+   zend_string *name;
+   zval *child;
+   smart_str_appendc(buf, '[');
+   ZEND_HASH_FOREACH_KEY_VAL(Z_ARRVAL_P(value), i, name, child) {
+    if (name) cache_segment(buf, 'k', ZSTR_VAL(name), ZSTR_LEN(name));
+    else { smart_str_appendc(buf, 'i'); smart_str_append_long(buf, (zend_long)i); smart_str_appendc(buf, ':'); }
+    cache_argument(buf, child, depth+1);
+    if (EG(exception)) return;
+   } ZEND_HASH_FOREACH_END();
+   smart_str_appendc(buf, ']');
+   break;
+  }
+  case IS_STRING: cache_segment(buf, 's', Z_STRVAL_P(value), Z_STRLEN_P(value)); break;
+  case IS_LONG: smart_str_appendc(buf, 'l'); smart_str_append_long(buf, Z_LVAL_P(value)); smart_str_appendc(buf, ';'); break;
+  case IS_DOUBLE: {
+   char hex[17];
+   const unsigned char *p = (const unsigned char *)&Z_DVAL_P(value);
+   for (int j = 0; j < 8; j++) snprintf(hex + 2*j, 3, "%02x", (unsigned)p[j]);
+   cache_segment(buf, 'd', hex, 16);
+   break;
+  }
+  case IS_TRUE: smart_str_appendc(buf, 't'); break;
+  case IS_FALSE: smart_str_appendc(buf, 'f'); break;
+  case IS_NULL: smart_str_appendc(buf, 'n'); break;
+  default: zend_value_error("Use an explicit scalar cache key instead of an object or resource");
+ }
+}
+
+static zend_long cache_seconds(zval *ttl) {
+ zend_long n = ttl ? zval_get_long(ttl) : 0;
+ return n > 0 ? n : 0;
+}
 void gene_cache_key(zval *sign, int type, zval *object, zval *args, zval *ttl, zval *retval, int hash_mode) /*{{{*/
 {
 	smart_str tmp_s = {0};
 	zval *class = NULL, *method = NULL;
 
-	if (gene_cache_try_build_simple_key(sign, type, object, args, ttl, retval, hash_mode)) {
-		return;
-	}
-	
-	smart_str_alloc(&tmp_s, 128, 0);
-	
-	if (Z_TYPE_P(object) == IS_ARRAY) {
-		class = zend_hash_index_find(Z_ARRVAL_P(object), 0);
-		method = zend_hash_index_find(Z_ARRVAL_P(object), 1);
-		if (Z_TYPE_P(class) == IS_OBJECT) {
-			zend_string *class_name = Z_OBJCE_P(class)->name;
-			smart_str_appendl(&tmp_s, ZSTR_VAL(class_name), ZSTR_LEN(class_name));
-		} else if (Z_TYPE_P(class) == IS_STRING) {
-			smart_str_appendl(&tmp_s, Z_STRVAL_P(class), Z_STRLEN_P(class));
-		}
-		smart_str_appendc(&tmp_s, '.');
-		if (Z_TYPE_P(method) == IS_STRING) {
-			smart_str_appendl(&tmp_s, Z_STRVAL_P(method), Z_STRLEN_P(method));
-		}
-	}
-	if (Z_TYPE_P(args) == IS_ARRAY) {
-		smart_str_appendc(&tmp_s, ':');
-		makeArgsArr(args, &tmp_s);
-	}
-	if (ttl != NULL && Z_TYPE_P(ttl) == IS_LONG) {
-		smart_str_appendc(&tmp_s, ':');
-		smart_str_append_long(&tmp_s, Z_LVAL_P(ttl));
-	}
+ ZVAL_NULL(retval);
+ if (Z_TYPE_P(object) != IS_ARRAY || !(class = zend_hash_index_find(Z_ARRVAL_P(object), 0)) ||
+     !(method = zend_hash_index_find(Z_ARRVAL_P(object), 1)) || Z_TYPE_P(method) != IS_STRING ||
+     (Z_TYPE_P(class) != IS_OBJECT && Z_TYPE_P(class) != IS_STRING)) {
+  zend_value_error("Cache callback must be [object or class, method]");
+  return;
+ }
+ zend_string *name = Z_TYPE_P(class) == IS_OBJECT ? Z_OBJCE_P(class)->name : Z_STR_P(class);
+ cache_segment(&tmp_s, 'C', ZSTR_VAL(name), ZSTR_LEN(name));
+ cache_segment(&tmp_s, 'M', Z_STRVAL_P(method), Z_STRLEN_P(method));
+ if (args) cache_argument(&tmp_s, args, 0);
+ smart_str_appendc(&tmp_s, 'T');
+ if (!EG(exception)) smart_str_append_long(&tmp_s, cache_seconds(ttl));
+ if (EG(exception)) { smart_str_free(&tmp_s); return; }
 	smart_str_0(&tmp_s);
 	
 	/* Compute final key = sign + [prefix] + hash, writing hash directly into result */
@@ -616,72 +450,7 @@ void gene_cache_key(zval *sign, int type, zval *object, zval *args, zval *ttl, z
 	ZVAL_STR(retval, result);
 }/*}}}*/
 
-void makeArgsArr(zval *arr, smart_str *tmp_s) { /*{{{*/
-	zend_ulong indexs;
-	zend_string *id = NULL;
-	zval *element = NULL;
-	ZEND_HASH_FOREACH_KEY_VAL_IND(Z_ARRVAL_P(arr), indexs, id, element)
-	{
-		makeArgsKey(indexs, id, element, tmp_s);
-		smart_str_appendc(tmp_s,  '-');
-	}ZEND_HASH_FOREACH_END();
-}
-/*}}}*/
-void convert_val_to_string(zval *element, smart_str *tmp_s) { /*{{{*/
-	switch (Z_TYPE_P(element)) {
-		case IS_LONG:
-			smart_str_append_long(tmp_s, Z_LVAL_P(element));
-			return;
-		case IS_DOUBLE: {
-			char buf[64];
-			int len = snprintf(buf, sizeof(buf), "%.*G", 14, Z_DVAL_P(element));
-			smart_str_appendl(tmp_s, buf, (size_t)len);
-			return;
-		}
-		case IS_TRUE:
-			smart_str_appendc(tmp_s, '1');
-			return;
-		case IS_FALSE:
-		case IS_NULL:
-			return;
-		default: {
-			zval tmp;
-			ZVAL_COPY(&tmp, element);
-			convert_to_string(&tmp);
-			smart_str_appendl(tmp_s, Z_STRVAL(tmp), Z_STRLEN(tmp));
-			zval_ptr_dtor(&tmp);
-		}
-	}
-}
-/*}}}*/
-void makeArgsKey(zend_ulong indexs, zend_string *id, zval *element, smart_str *tmp_s) { /*{{{*/
-	if (id != NULL) {
-		smart_str_appendl(tmp_s,  ZSTR_VAL(id), ZSTR_LEN(id));
-	} else {
-		smart_str_append_long(tmp_s,  indexs);
-	}
-	if (element != NULL) {
-		smart_str_appendc(tmp_s,  '.');
-		switch (Z_TYPE_P(element)) {
-			case IS_STRING:
-				smart_str_appendl(tmp_s,  Z_STRVAL_P(element), Z_STRLEN_P(element));
-				break;
-			case IS_ARRAY:
-				makeArgsArr(element, tmp_s);
-				break;
-			case IS_OBJECT: {
-				smart_str_appendl(tmp_s,  ZSTR_VAL(Z_OBJCE_P(element)->name), ZSTR_LEN(Z_OBJCE_P(element)->name));
-				break;
-			}
-			case IS_REFERENCE:
-				break;
-			default:
-				convert_val_to_string(element, tmp_s);
-				break;
-		}
-	}
-}
-/*}}}*/
+
 
 /* [GENE_FIX:2026-09-23 P4/R10] Callback method cache lives at file scope so
  * gene_cache_call_reset() can zero it from RINIT. Only immutable/internal
@@ -1171,7 +940,8 @@ void gene_cache_update_version(zval *versionSign, zval *versionField, zval *obje
 	zval *value = NULL;
 	zend_string *key = NULL;
 	zval incr_val;
-	ZVAL_LONG(&incr_val, 1);
+ /* Atomic random delta seeds recreated counters without a read/set race. */
+ ZVAL_LONG(&incr_val, php_mt_rand_range(1, 1073741823));
 	if (versionField != NULL && Z_TYPE_P(versionField) == IS_ARRAY) {
 		ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(versionField), key, value)
 		{
@@ -1251,7 +1021,7 @@ void curVersion(zval *versionField, zval *cache, zval *retval) {
 				if (val) {
 					Z_TRY_ADDREF_P(val);
 					add_assoc_zval_ex(retval, Z_STRVAL_P(element), Z_STRLEN_P(element), val);
-				}
+    } else add_assoc_null_ex(retval, Z_STRVAL_P(element), Z_STRLEN_P(element));
 			}
 			i++;
 		}ZEND_HASH_FOREACH_END();
@@ -1280,7 +1050,7 @@ int checkVersion(zval *oldVersion, zval *newVersion, zval *mode) {
 	if (oldVersion == NULL || newVersion == NULL || Z_TYPE_P(oldVersion) != IS_ARRAY || Z_TYPE_P(newVersion) != IS_ARRAY) {
 		return 0;
 	}
-	if (mode && Z_TYPE_P(mode) == IS_TRUE) {
+ {
 		if (zend_hash_num_elements(Z_ARRVAL_P(newVersion)) != zend_hash_num_elements(Z_ARRVAL_P(oldVersion))) {
 			return 0;
 		}
@@ -1291,8 +1061,9 @@ int checkVersion(zval *oldVersion, zval *newVersion, zval *mode) {
 
 	ZEND_HASH_FOREACH_STR_KEY_VAL(Z_ARRVAL_P(newVersion), id, element)
 	{
+		if (!id || Z_TYPE_P(element) == IS_NULL || Z_TYPE_P(element) == IS_FALSE) return 0;
 		zval *val = zend_hash_find(Z_ARRVAL_P(oldVersion), id);
-		if (!val) {
+		if (!val || Z_TYPE_P(val) == IS_NULL || Z_TYPE_P(val) == IS_FALSE) {
 			return 0;
 		}
 		if (gene_cache_zval_get_long_fast(val) != gene_cache_zval_get_long_fast(element)) {
@@ -1323,7 +1094,14 @@ PHP_METHOD(gene_cache, __construct)
 }
 /* }}} */
 
-
+static void cache_box(zval *box, zval *value) {
+ array_init_size(box, 1);
+ Z_TRY_ADDREF_P(value);
+ add_assoc_zval(box, "gene4.value", value);
+}
+static zval *cache_unbox(zval *box) {
+ return box && Z_TYPE_P(box) == IS_ARRAY ? zend_hash_str_find(Z_ARRVAL_P(box), ZEND_STRL("gene4.value")) : NULL;
+}
 /*
  * {{{ public gene_cache::cached($key)
  */
@@ -1334,6 +1112,8 @@ PHP_METHOD(gene_cache, cached)
 	if (zend_parse_parameters(ZEND_NUM_ARGS(), "zz|z", &obj, &args, &ttl) == FAILURE) {
 		return;
 	}
+	/* Legacy non-array callbacks are no-ops; incomplete arrays still throw. */
+	if (Z_TYPE_P(obj) != IS_ARRAY) RETURN_NULL();
 	config = OBJ_PROP(Z_OBJ_P(self), gene_cache_offset_config);
 	if (!config || Z_TYPE_P(config) != IS_ARRAY) {
 		RETURN_NULL();
@@ -1354,13 +1134,15 @@ PHP_METHOD(gene_cache, cached)
 
 	zval key, ret;
 	gene_cache_key(sign, 1, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_cache_get(hook, &key, &ret);
 	if (EG(exception)) {
 		zval_ptr_dtor(&ret);
 		zval_ptr_dtor(&key);
 		RETURN_NULL();
 	}
-	if (Z_TYPE(ret) == IS_FALSE) {
+ zval *hit = cache_unbox(&ret);
+ if (!hit) {
 		zval data;
 		int filled = gene_cache_fill(&key, obj, args, &data, 1);
 		if (EG(exception)) {
@@ -1371,14 +1153,18 @@ PHP_METHOD(gene_cache, cached)
 		}
 		hook = filled == GENE_CACHE_FILL_SELF ? gene_di_get(Z_STR_P(hookName)) : NULL;
 		if (hook) {
-			hook_cache_set(hook, &key, &data, ttl);
+   zval box;
+   cache_box(&box, &data);
+			hook_cache_set(hook, &key, &box, ttl);
+   zval_ptr_dtor(&box);
 		}
 		zval_ptr_dtor(&key);
 		zval_ptr_dtor(&ret);
 		RETURN_ZVAL(&data, 1, 1);
 	}
 	zval_ptr_dtor(&key);
-	RETURN_ZVAL(&ret, 1, 1);
+ RETVAL_COPY(hit);
+ zval_ptr_dtor(&ret);
 }
 /* }}} */
 
@@ -1412,8 +1198,10 @@ PHP_METHOD(gene_cache, localCached)
 
 	zval key, ret;
 	gene_cache_key(sign, 1, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_apcu_fetch(&key, &ret);
-	if (Z_TYPE(ret) == IS_FALSE) {
+ zval *hit = cache_unbox(&ret);
+ if (!hit) {
 		zval data;
 		int filled = gene_cache_fill(&key, obj, args, &data, 1);
 		if (EG(exception)) {
@@ -1425,14 +1213,18 @@ PHP_METHOD(gene_cache, localCached)
 		zval_ptr_dtor(&ret);
 		ZVAL_TRUE(&ret);
 		if (filled == GENE_CACHE_FILL_SELF) {
-			gene_apcu_store(&key, &data, ttl, &ret);
+   zval box;
+   cache_box(&box, &data);
+			gene_apcu_store(&key, &box, ttl, &ret);
+   zval_ptr_dtor(&box);
 		}
 		zval_ptr_dtor(&key);
 		zval_ptr_dtor(&ret);
 		RETURN_ZVAL(&data, 1, 1);
 	}
 	zval_ptr_dtor(&key);
-	RETURN_ZVAL(&ret, 1, 1);
+ RETVAL_COPY(hit);
+ zval_ptr_dtor(&ret);
 }
 /* }}} */
 
@@ -1466,6 +1258,7 @@ PHP_METHOD(gene_cache, unsetCached)
 
 	zval key;
 	gene_cache_key(sign, 1, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_cache_del(hook, &key, return_value);
 	zval_ptr_dtor(&key);
 }
@@ -1496,6 +1289,7 @@ PHP_METHOD(gene_cache, unsetLocalCached)
 
 	zval key;
 	gene_cache_key(sign, 1, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_apcu_del(&key, return_value);
 	zval_ptr_dtor(&key);
 }
@@ -1533,8 +1327,45 @@ PHP_METHOD(gene_cache, cachedVersion)
 	zval key, cache, cache_key;
 	zval *data = NULL,*cacheData = NULL,*cacheVersion = NULL;
 	gene_cache_key(sign, 0, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_cache_get_version_arr(versionSign, versionField, &cache_key, &key, (int)hash_mode);
+	zval store;
+	ZVAL_COPY(&store, hook);
+	hook = &store;
 	gene_cache_get(hook, &cache_key, &cache);
+	/* Seed missing counters before computing data. Never reuse the old payload
+	 * on this request, even if a recreated counter matches its old value. */
+	bool bootstrapped = false;
+	if (!EG(exception) && (Z_TYPE(cache) == IS_FALSE || Z_TYPE(cache) == IS_NULL)) {
+		array_init(&cache);
+	}
+	if (!EG(exception) && Z_TYPE(cache) == IS_ARRAY && Z_TYPE_P(hook) == IS_OBJECT &&
+			(zend_hash_str_exists(&Z_OBJCE_P(hook)->function_table, ZEND_STRL("incr")) ||
+			 Z_OBJCE_P(hook)->__call)) {
+		zval *field;
+		zend_ulong index;
+		SEPARATE_ARRAY(&cache);
+		ZEND_HASH_FOREACH_NUM_KEY_VAL(Z_ARRVAL(cache_key), index, field) {
+			if (!index) continue;
+			zval *current = zend_hash_find(Z_ARRVAL(cache), Z_STR_P(field));
+			if (current && Z_TYPE_P(current) != IS_NULL && Z_TYPE_P(current) != IS_FALSE) continue;
+			zval step, seeded;
+			ZVAL_LONG(&step, php_mt_rand_range(1, 1073741823));
+			ZVAL_UNDEF(&seeded);
+			bootstrapped = true;
+			gene_cache_incr(hook, field, &step, &seeded);
+			if (EG(exception)) {
+				zval_ptr_dtor(&seeded);
+				break;
+			}
+			if (Z_TYPE(seeded) == IS_LONG || Z_TYPE(seeded) == IS_STRING) {
+				zend_hash_update(Z_ARRVAL(cache), Z_STR_P(field), &seeded);
+			} else {
+				zval_ptr_dtor(&seeded);
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+	zval_ptr_dtor(&store);
 	if (EG(exception)) {
 		zval_ptr_dtor(&cache);
 		zval_ptr_dtor(&cache_key);
@@ -1552,7 +1383,7 @@ PHP_METHOD(gene_cache, cachedVersion)
 			/* [GENE_FIX:2026-08-23 P2-2] A half-written entry (version present,
 			 * data missing) must be treated as a miss — dereferencing a NULL
 			 * cacheData below would crash. */
-			if (cacheData == NULL || cacheVersion == NULL || checkVersion(cacheVersion, &cur_version, mode) == 0) {
+			if (bootstrapped || cacheData == NULL || cacheVersion == NULL || checkVersion(cacheVersion, &cur_version, mode) == 0) {
 				zval data_new,cur_data;
 				gene_cache_fill(&key, obj, args, &cur_data, 0);
 				if (EG(exception)) {
@@ -1665,6 +1496,7 @@ PHP_METHOD(gene_cache, localCachedVersion)
 
 	zval key, cache, cache_key, cur_version;
 	gene_cache_key(sign, 0, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_apcu_fetch(&key, &cache);
 	gene_cache_get_version_arr(versionSign, versionField, &cache_key, NULL, (int)hash_mode);
 	hook = gene_di_get(Z_STR_P(hookName));
@@ -1675,6 +1507,10 @@ PHP_METHOD(gene_cache, localCachedVersion)
 		RETURN_NULL();
 	}
 	gene_cache_get(hook, &cache_key, &cur_version);
+ if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(cache_key))) {
+  zval_ptr_dtor(&cur_version);
+  ZVAL_NULL(&cur_version);
+ }
 	if (EG(exception)) {
 		zval_ptr_dtor(&cur_version);
 		zval_ptr_dtor(&cache_key);
@@ -1843,6 +1679,7 @@ PHP_METHOD(gene_cache, processCached)
 
 	zval key;
 	gene_cache_key(sign, 1, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	if (gene_business_memory_get_copy(Z_STRVAL(key), Z_STRLEN(key), return_value)) {
 		zval_ptr_dtor(&key);
 		return;
@@ -1858,7 +1695,7 @@ PHP_METHOD(gene_cache, processCached)
 		RETURN_NULL();
 	}
 	GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
-	gene_memory_set(Z_STRVAL(key), Z_STRLEN(key), &data, 0);
+	gene_memory_cache_set(Z_STRVAL(key), Z_STRLEN(key), &data, cache_seconds(ttl));
 	GENE_CACHE_LAYER_MEMORY_WRITE_LEAVE();
 	zval_ptr_dtor(&key);
 	RETURN_ZVAL(&data, 1, 1);
@@ -1890,6 +1727,7 @@ PHP_METHOD(gene_cache, unsetProcessCached)
 
 	zval key;
 	gene_cache_key(sign, 1, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
 	RETVAL_BOOL(gene_memory_del(Z_STRVAL(key), Z_STRLEN(key)));
 	GENE_CACHE_LAYER_MEMORY_WRITE_LEAVE();
@@ -1926,6 +1764,7 @@ PHP_METHOD(gene_cache, processCachedVersion)
 	zval key, cache_key, cur_version, cached_local;
 	zval *cached_val = NULL;
 	gene_cache_key(sign, 0, obj, args, ttl, &key, (int)hash_mode);
+ if (EG(exception)) RETURN_THROWS();
 	gene_cache_get_version_arr(versionSign, versionField, &cache_key, NULL, (int)hash_mode);
 	hook = gene_di_get(Z_STR_P(hookName));
 	if (!hook) {
@@ -1934,6 +1773,10 @@ PHP_METHOD(gene_cache, processCachedVersion)
 		RETURN_NULL();
 	}
 	gene_cache_get(hook, &cache_key, &cur_version);
+ if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(cache_key))) {
+  zval_ptr_dtor(&cur_version);
+  ZVAL_NULL(&cur_version);
+ }
 	if (EG(exception)) {
 		zval_ptr_dtor(&cur_version);
 		zval_ptr_dtor(&cache_key);
@@ -1963,7 +1806,7 @@ PHP_METHOD(gene_cache, processCachedVersion)
 			}
 			gene_cache_build_version_payload(&data_new, &cur_data, &cur_version);
 			GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
-			gene_memory_set(Z_STRVAL(key), Z_STRLEN(key), &data_new, 0);
+			gene_memory_cache_set(Z_STRVAL(key), Z_STRLEN(key), &data_new, cache_seconds(ttl));
 			GENE_CACHE_LAYER_MEMORY_WRITE_LEAVE();
 			zval_ptr_dtor(&data_new);
 			zval_ptr_dtor(&cached_local);
@@ -1997,7 +1840,7 @@ PHP_METHOD(gene_cache, processCachedVersion)
 	}
 	gene_cache_build_version_payload(&data_new, &cur_data, &cur_version);
 	GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
-	gene_memory_set(Z_STRVAL(key), Z_STRLEN(key), &data_new, 0);
+	gene_memory_cache_set(Z_STRVAL(key), Z_STRLEN(key), &data_new, cache_seconds(ttl));
 	GENE_CACHE_LAYER_MEMORY_WRITE_LEAVE();
 	zval_ptr_dtor(&data_new);
 	zval_ptr_dtor(&cur_version);
@@ -2064,6 +1907,12 @@ PHP_METHOD(gene_cache, cachedBatch)
 		ZVAL_COPY_VALUE(&objs[i], obj_val);
 		ZVAL_COPY_VALUE(&args_arr[i], args_val);
 		gene_cache_key(sign, 1, obj_val, args_val, ttl, &keys[i], (int)hash_mode);
+  if (EG(exception)) {
+   gene_cache_dtor_span(keys, 0, i);
+   zval_ptr_dtor(&keys_batch);
+   efree(keys); efree(objs); efree(args_arr);
+   RETURN_THROWS();
+  }
 		Z_TRY_ADDREF(keys[i]);
 		add_next_index_zval(&keys_batch, &keys[i]);
 		i++;
@@ -2090,9 +1939,7 @@ PHP_METHOD(gene_cache, cachedBatch)
 		zval *cached = NULL;
 		if (Z_TYPE(cache_result) == IS_ARRAY) {
 			cached = zend_hash_find(Z_ARRVAL(cache_result), Z_STR(keys[i]));
-			if (cached && (Z_TYPE_P(cached) == IS_FALSE || Z_TYPE_P(cached) == IS_NULL)) {
-				cached = NULL;
-			}
+   cached = cache_unbox(cached);
 		}
 		if (cached) {
 			Z_TRY_ADDREF_P(cached);
@@ -2112,7 +1959,10 @@ PHP_METHOD(gene_cache, cachedBatch)
 			}
 			hook = gene_di_get(Z_STR_P(hookName));
 			if (hook) {
-				hook_cache_set(hook, &keys[i], &data, ttl);
+   zval box;
+   cache_box(&box, &data);
+				hook_cache_set(hook, &keys[i], &box, ttl);
+   zval_ptr_dtor(&box);
 			}
 			add_next_index_zval(return_value, &data);
 		}
@@ -2182,6 +2032,12 @@ PHP_METHOD(gene_cache, localCachedBatch)
 		ZVAL_COPY_VALUE(&objs[i], obj_val);
 		ZVAL_COPY_VALUE(&args_arr[i], args_val);
 		gene_cache_key(sign, 1, obj_val, args_val, ttl, &keys[i], (int)hash_mode);
+  if (EG(exception)) {
+   gene_cache_dtor_span(keys, 0, i);
+   zval_ptr_dtor(&keys_batch);
+   efree(keys); efree(objs); efree(args_arr);
+   RETURN_THROWS();
+  }
 		Z_TRY_ADDREF(keys[i]);
 		add_next_index_zval(&keys_batch, &keys[i]);
 		i++;
@@ -2200,6 +2056,7 @@ PHP_METHOD(gene_cache, localCachedBatch)
 		zval *cached = NULL;
 		if (Z_TYPE(apcu_result) == IS_ARRAY) {
 			cached = zend_hash_find(Z_ARRVAL(apcu_result), Z_STR(keys[i]));
+   cached = cache_unbox(cached);
 		}
 		if (cached) {
 			Z_TRY_ADDREF_P(cached);
@@ -2217,7 +2074,10 @@ PHP_METHOD(gene_cache, localCachedBatch)
 				efree(args_arr);
 				RETURN_NULL();
 			}
-			gene_apcu_store(&keys[i], &data, ttl, &ret);
+   zval box;
+   cache_box(&box, &data);
+			gene_apcu_store(&keys[i], &box, ttl, &ret);
+   zval_ptr_dtor(&box);
 			zval_ptr_dtor(&ret);
 			add_next_index_zval(return_value, &data);
 		}
@@ -2281,6 +2141,12 @@ PHP_METHOD(gene_cache, processCachedBatch)
 		ZVAL_COPY_VALUE(&objs[i], obj_val);
 		ZVAL_COPY_VALUE(&args_arr[i], args_val);
 		gene_cache_key(sign, 1, obj_val, args_val, ttl, &keys[i], (int)hash_mode);
+  if (EG(exception)) {
+   gene_cache_dtor_span(keys, 0, i);
+   /* No aggregate allocated yet. */
+   efree(keys); efree(objs); efree(args_arr);
+   RETURN_THROWS();
+  }
 		i++;
 	} ZEND_HASH_FOREACH_END();
 
@@ -2306,7 +2172,7 @@ PHP_METHOD(gene_cache, processCachedBatch)
 				RETURN_NULL();
 			}
 			GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
-			gene_memory_set(Z_STRVAL(keys[i]), Z_STRLEN(keys[i]), &data, 0);
+			gene_memory_cache_set(Z_STRVAL(keys[i]), Z_STRLEN(keys[i]), &data, cache_seconds(ttl));
 			GENE_CACHE_LAYER_MEMORY_WRITE_LEAVE();
 			add_next_index_zval(return_value, &data);
 		}
@@ -2379,6 +2245,12 @@ PHP_METHOD(gene_cache, cachedVersionBatch)
 		ZVAL_COPY_VALUE(&objs[i], obj_val);
 		ZVAL_COPY_VALUE(&args_arr[i], args_val);
 		gene_cache_key(sign, 0, obj_val, args_val, ttl, &data_keys[i], (int)hash_mode);
+  if (EG(exception)) {
+   gene_cache_dtor_span(data_keys, 0, i);
+   zval_ptr_dtor(&batch_keys); zval_ptr_dtor(&version_keys);
+   efree(data_keys); efree(objs); efree(args_arr);
+   RETURN_THROWS();
+  }
 		Z_TRY_ADDREF(data_keys[i]);
 		add_next_index_zval(&batch_keys, &data_keys[i]);
 		i++;
@@ -2407,11 +2279,11 @@ PHP_METHOD(gene_cache, cachedVersionBatch)
 	array_init_size(&cur_version, ver_count);
 	ZEND_HASH_FOREACH_VAL(Z_ARRVAL(version_keys), ver_elem) {
 		if (Z_TYPE_P(ver_elem) == IS_STRING) {
-			zval *val = zend_hash_find(Z_ARRVAL(cache_result), Z_STR_P(ver_elem));
+   zval *val = Z_TYPE(cache_result) == IS_ARRAY ? zend_hash_find(Z_ARRVAL(cache_result), Z_STR_P(ver_elem)) : NULL;
 			if (val) {
 				Z_TRY_ADDREF_P(val);
 				add_assoc_zval_ex(&cur_version, Z_STRVAL_P(ver_elem), Z_STRLEN_P(ver_elem), val);
-			}
+   } else add_assoc_null_ex(&cur_version, Z_STRVAL_P(ver_elem), Z_STRLEN_P(ver_elem));
 		}
 	} ZEND_HASH_FOREACH_END();
 
@@ -2532,6 +2404,12 @@ PHP_METHOD(gene_cache, localCachedVersionBatch)
 		ZVAL_COPY_VALUE(&objs[i], obj_val);
 		ZVAL_COPY_VALUE(&args_arr[i], args_val);
 		gene_cache_key(sign, 0, obj_val, args_val, ttl, &data_keys[i], (int)hash_mode);
+  if (EG(exception)) {
+   gene_cache_dtor_span(data_keys, 0, i);
+   zval_ptr_dtor(&apcu_batch);
+   efree(data_keys); efree(objs); efree(args_arr);
+   RETURN_THROWS();
+  }
 		Z_TRY_ADDREF(data_keys[i]);
 		add_next_index_zval(&apcu_batch, &data_keys[i]);
 		i++;
@@ -2544,6 +2422,10 @@ PHP_METHOD(gene_cache, localCachedVersionBatch)
 	gene_cache_get_version_arr(versionSign, versionField, &version_keys, NULL, (int)hash_mode);
 	zval cur_version;
 	gene_cache_get(hook, &version_keys, &cur_version);
+ if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(version_keys))) {
+  zval_ptr_dtor(&cur_version);
+  ZVAL_NULL(&cur_version);
+ }
 	if (EG(exception)) {
 		zval_ptr_dtor(&cur_version);
 		zval_ptr_dtor(&version_keys);
@@ -2665,12 +2547,22 @@ PHP_METHOD(gene_cache, processCachedVersionBatch)
 		ZVAL_COPY_VALUE(&objs[i], obj_val);
 		ZVAL_COPY_VALUE(&args_arr[i], args_val);
 		gene_cache_key(sign, 0, obj_val, args_val, ttl, &data_keys[i], (int)hash_mode);
+  if (EG(exception)) {
+   gene_cache_dtor_span(data_keys, 0, i);
+   /* No aggregate allocated yet. */
+   efree(data_keys); efree(objs); efree(args_arr);
+   RETURN_THROWS();
+  }
 		i++;
 	} ZEND_HASH_FOREACH_END();
 
 	gene_cache_get_version_arr(versionSign, versionField, &version_keys, NULL, (int)hash_mode);
 	zval cur_version;
 	gene_cache_get(hook, &version_keys, &cur_version);
+ if (Z_TYPE(cur_version) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL(cur_version)) != zend_hash_num_elements(Z_ARRVAL(version_keys))) {
+  zval_ptr_dtor(&cur_version);
+  ZVAL_NULL(&cur_version);
+ }
 	if (EG(exception)) {
 		zval_ptr_dtor(&cur_version);
 		zval_ptr_dtor(&version_keys);
@@ -2725,7 +2617,7 @@ PHP_METHOD(gene_cache, processCachedVersionBatch)
 		}
 		gene_cache_build_version_payload(&data_new, &cur_data, &cur_version);
 		GENE_CACHE_LAYER_MEMORY_WRITE_ENTER();
-		gene_memory_set(Z_STRVAL(data_keys[i]), Z_STRLEN(data_keys[i]), &data_new, 0);
+		gene_memory_cache_set(Z_STRVAL(data_keys[i]), Z_STRLEN(data_keys[i]), &data_new, cache_seconds(ttl));
 		GENE_CACHE_LAYER_MEMORY_WRITE_LEAVE();
 		zval_ptr_dtor(&data_new);
 		add_next_index_zval(return_value, &cur_data);
