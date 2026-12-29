@@ -1,0 +1,14 @@
+# 仍可用 @ 引用，但不进入默认检索，避免历史文档和静态资源挤占上下文
+demo/public/static/
+demo/public/static/layui/
+demo/public/static/mdediter/
+demo/application/Cache/
+demo/database/*.db
+plan/*.closed.md
+audit/AUDIT_REPORT_*.md
+README_EN.md
+test/*.log
+test/test.txt
+**/*.min.js
+**/*.min.css
+**/*.map
