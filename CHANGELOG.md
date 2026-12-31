@@ -12,6 +12,16 @@
 - **PHP 8.6**：V4 新增代码改用 `GENE_INI_BOOL`，恢复可编译。
 - **测试**：新增 `V4RegressionTest.php`，V4 独立脚本接入 TestRunner。
 
+### 💾 持久内存：性能、占用与泄漏
+
+- **修复泄漏**：配置/路由路径的标量节点提升为目录时，新建的持久键未被哈希表接管，每次泄漏一份；改为原地替换值。
+- **修复崩溃**：经 DI 实例化抽象类/接口时段错误，现正常抛出 `Error`；自定义校验器（或 `extend` 规则）对缺失字段返回通过时空指针崩溃。
+- **memory**：业务表数组改为单块分配（哈希表、键、字符串同处一块，行集共享键名）；列表保留 packed 布局；读取深拷贝不再逐键查找，行集键名共享。
+- **LRU**：淘汰从头游标开始，不再每次扫描已删除槽位；命中复用已存键，省去一次释放与分配。
+- **workerReady**：不再为框架表预留 `gene.cache_reserve` 个槽位（业务键早已使用独立的表），并删除 INI `gene.cache_reserve` 及其配置警告；`php.ini` 中残留的该行会被忽略，可直接删掉。
+- **gene_hrtime**：修复 Windows 上计数乘法溢出（10MHz QPC 约 30 分钟回绕一次）。
+- **测试**：新增 `MemoryStorageTest.php`；修正 `perfv3_leak_probe.php` 使用已被拒绝的字符串回调。**工具**：`tools/hotpath_bench.php`。
+
 ### ⚡ 派发与上下文热路径（续 6.2.11）
 
 - **router**：`gene_dispatch_stopped()` 合并 `app_stopped`/`response_ended` 判定，PC 直派与闭包派发路径各检查点共用一次 `gene_request_ctx()`；`fn_cache` 写入改为 `zend_hash_add` + `ZVAL_STR` 共享键，去掉先 find 再 add 的重复探测与闭包多余 `TRY_ADDREF`。

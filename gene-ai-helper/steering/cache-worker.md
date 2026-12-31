@@ -9,8 +9,8 @@ fileMatchPattern: ["src/cache/**/*", "src/session/**/*", "src/app/**/*", "src/co
 
 ## Cache / Worker
 
-- `gene.cache_reserve <= gene.cache_max_items` 是矛盾配置。`workerReady()` 会将有效 reserve 向上修正为 `max_items + max(64, max_items/4)`；该修正只增加内存占用，不改变淘汰语义，并仅记录一次 warning，提示修正 `php.ini`。
-- Swoole 模式下，上述诊断通过 `gene_log_diag()` 仅写入 `error_log`，不得触发用户错误处理器，以免 workerStart 中的异常导致 worker 无限重启。
+- 框架表 `GENE_G(cache)` 在 freeze 后禁止写入，业务键只进 `business_cache`，因此 `workerReady()` 不预扩容；新增写入路径必须经 `gene_memory_write_allowed()` 或业务写入括号，不得让框架表在 freeze 后增长。
+- Swoole 模式下，`workerReady()` 内若需输出诊断，应通过 `gene_log_diag()` 仅写入 `error_log`，不得触发用户错误处理器，以免 workerStart 中的异常导致 worker 无限重启。
 - `workerReady()` 是幂等的一次性引导钩子。`worker_ready` 标记命中后直接返回：不得重复写日志，也不得在 freeze 后扩容 bucket 数组；扩容会移动 `arData`，导致读者持有的裸指针悬垂。
 
 ## Memory / Session

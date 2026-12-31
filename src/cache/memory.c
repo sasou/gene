@@ -37,7 +37,6 @@ ZEND_END_ARG_INFO()
 
 static void gene_memory_hash_copy(HashTable *target, HashTable *source);
 static void gene_memory_zval_persistent(zval *dst, zval *source);
-static void gene_memory_hash_copy_deep(HashTable *target, HashTable *source);
 
 
 ZEND_BEGIN_ARG_INFO_EX(gene_memory_arg_construct, 0, 0, 0)
@@ -116,7 +115,12 @@ static void gene_memory_zval_dtor(zval *zvalue) {
 		pefree(Z_PTR_P(zvalue), 1);
 		break;
 	case IS_ARRAY:
-		gene_hash_destroy(Z_ARRVAL_P(zvalue));
+		if (Z_ARRVAL_P(zvalue)->pDestructor == NULL) {
+			/* Single-block value, see gene_memory_block_build(). */
+			pefree(Z_ARRVAL_P(zvalue), 1);
+		} else {
+			gene_hash_destroy(Z_ARRVAL_P(zvalue));
+		}
 		break;
 	default:
 		break;
@@ -222,12 +226,12 @@ static zval* gene_symtable_update(HashTable *ht, zend_string *key, zval *zv) /* 
 }
 /* }}} */
 
-static void gene_hash_init(zval *zv, uint32_t size) /* {{{ */{
+static void gene_hash_init(zval *zv, uint32_t size, bool packed) /* {{{ */{
 	HashTable *ht;
 	PALLOC_HASHTABLE(ht);
 	zend_hash_init(ht, size, NULL, gene_memory_zval_dtor, 1);
 
-	zend_hash_real_init(ht, 0);
+	zend_hash_real_init(ht, packed);
 	HT_ALLOW_COW_VIOLATION(ht);
 
 	ZVAL_ARR(zv, ht);
@@ -239,37 +243,29 @@ static void gene_hash_init(zval *zv, uint32_t size) /* {{{ */{
 /* }}} */
 
 void gene_hash_destroy(HashTable *ht) /* {{{ */{
-	zend_string **keys = NULL;
 	zend_string *key;
-	uint32_t key_count = 0;
-	uint32_t i;
+	zval *val;
 
 	if (!ht) {
 		return;
 	}
-
-	if (ht->nNumUsed > 0) {
-		/* [GENE_AUDIT:2026-07-13 M3] pemalloc (malloc) returns NULL on OOM and
-		 * does not bailout like emalloc; skip key collection rather than crash
-		 * (worst case the persistent keys leak until process exit). */
-		keys = (zend_string **) pemalloc(sizeof(zend_string *) * ht->nNumUsed, 1);
-		if (keys) {
-			ZEND_HASH_FOREACH_STR_KEY(ht, key) {
-				if (key && (GC_FLAGS(key) & (IS_STR_INTERNED | IS_STR_PERMANENT))) {
-					keys[key_count++] = key;
-				}
-			} ZEND_HASH_FOREACH_END();
+	/* Persistent keys are flagged interned, so zend_hash_destroy() would skip
+	 * them. Release values and keys in one walk, then let it free the storage. */
+	ZEND_HASH_FOREACH_STR_KEY_VAL(ht, key, val) {
+		if (ht->pDestructor) {
+			ht->pDestructor(val);
 		}
-	}
-
+		if (key) {
+			if (ZSTR_IS_INTERNED(key)) {
+				pefree(key, 1);
+			} else {
+				zend_string_release_ex(key, 1);
+			}
+		}
+	} ZEND_HASH_FOREACH_END();
+	ht->nNumUsed = 0;
+	ht->nNumOfElements = 0;
 	zend_hash_destroy(ht);
-
-	for (i = 0; i < key_count; i++) {
-		pefree(keys[i], 1);
-	}
-	if (keys) {
-		pefree(keys, 1);
-	}
 	pefree(ht, 1);
 } /* }}} */
 /*
@@ -279,10 +275,13 @@ void gene_memory_init() {
 	if (!GENE_G(cache)) {
 		PALLOC_HASHTABLE(GENE_G(cache));
 		zend_hash_init(GENE_G(cache), 8, NULL, gene_memory_zval_dtor, 1);
+		/* Never packed: gene_memory_del_core() reads the slot as a Bucket. */
+		zend_hash_real_init_mixed(GENE_G(cache));
 	}
 	if (!GENE_G(business_cache)) {
 		PALLOC_HASHTABLE(GENE_G(business_cache));
 		zend_hash_init(GENE_G(business_cache), 8, NULL, gene_memory_business_zval_dtor, 1);
+		zend_hash_real_init_mixed(GENE_G(business_cache));
 	}
 	if (!GENE_G(cache_easy)) {
 		PALLOC_HASHTABLE(GENE_G(cache_easy));
@@ -369,6 +368,197 @@ int gene_memory_write_allowed(const char *op) {
 }
 /* }}} */
 
+/* {{{ Single-block persistent arrays (business table).
+ *
+ * A business value is replaced or dropped as a whole, never edited in place,
+ * so the whole tree (tables, buckets, strings) is laid out in one pemalloc
+ * block: one malloc per write, one free per delete, no per-string allocator
+ * overhead. Keys that share a zend_string in the source (row sets) are stored
+ * once. pDestructor == NULL marks the root; nested tables are never released
+ * on their own. The visible shape stays IS_ARRAY_IMMUTABLE plus interned
+ * strings, exactly like gene_hash_init() trees.
+ *
+ * The size and build passes must walk identically: same iteration order and
+ * same key memo replacement. */
+#define GENE_HT_IS_LIST(ht) (HT_IS_PACKED(ht) && HT_IS_WITHOUT_HOLES(ht) && zend_hash_num_elements(ht) > 0)
+#define GENE_BLOCK_ALIGN(n) (((n) + 7) & ~(size_t)7)
+#define GENE_KEY_MEMO_SLOTS 32
+#define GENE_KEY_MEMO_SLOT(k) ((uint32_t)(((uintptr_t)(k) >> 4) ^ ((uintptr_t)(k) >> 9)) & (GENE_KEY_MEMO_SLOTS - 1))
+#if PHP_VERSION_ID >= 80200
+#define GENE_PACKED_ELEM sizeof(zval)
+#else
+#define GENE_PACKED_ELEM sizeof(Bucket)
+#endif
+
+typedef struct _gene_key_memo {
+	zend_string *src[GENE_KEY_MEMO_SLOTS];
+	zend_string *dst[GENE_KEY_MEMO_SLOTS];
+} gene_key_memo;
+
+static zend_always_inline size_t gene_block_table_size(HashTable *source) {
+	uint32_t n = zend_hash_num_elements(source), size = HT_MIN_SIZE;
+	if (GENE_HT_IS_LIST(source)) {
+		return GENE_BLOCK_ALIGN(sizeof(HashTable))
+			+ GENE_BLOCK_ALIGN(HT_HASH_SIZE(HT_MIN_MASK) + (size_t)n * GENE_PACKED_ELEM);
+	}
+	while (size < n) {
+		size += size;
+	}
+	return GENE_BLOCK_ALIGN(sizeof(HashTable))
+		+ GENE_BLOCK_ALIGN(HT_HASH_SIZE(HT_SIZE_TO_MASK(size)) + (size_t)n * sizeof(Bucket));
+}
+
+/* Returns 0 when the array has numeric string keys ("5"): those need the
+ * symtable normalization of the generic path. */
+static bool gene_memory_block_size(HashTable *source, gene_key_memo *memo, size_t *total) {
+	zend_string *key;
+	zval *val;
+	zend_ulong idx;
+
+	*total += gene_block_table_size(source);
+	ZEND_HASH_FOREACH_STR_KEY_VAL(source, key, val) {
+		if (key) {
+			uint32_t slot = GENE_KEY_MEMO_SLOT(key);
+			if (memo->src[slot] != key) {
+				if (UNEXPECTED(ZEND_HANDLE_NUMERIC(key, idx))) {
+					return 0;
+				}
+				memo->src[slot] = key;
+				*total += GENE_BLOCK_ALIGN(_ZSTR_STRUCT_SIZE(ZSTR_LEN(key)));
+			}
+		}
+		ZVAL_DEREF(val);
+		if (Z_TYPE_P(val) == IS_STRING) {
+			*total += GENE_BLOCK_ALIGN(_ZSTR_STRUCT_SIZE(Z_STRLEN_P(val)));
+		} else if (Z_TYPE_P(val) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(val)) > 0) {
+			if (!gene_memory_block_size(Z_ARRVAL_P(val), memo, total)) {
+				return 0;
+			}
+		} else if (UNEXPECTED(Z_TYPE_P(val) == IS_OBJECT || Z_TYPE_P(val) == IS_RESOURCE)) {
+			/* Bails out here, before the block is allocated. */
+			zend_error(E_ERROR, "An unsupported data type");
+		}
+	} ZEND_HASH_FOREACH_END();
+	return 1;
+}
+
+static zend_string *gene_memory_block_str(char **p, zend_string *source) {
+	zend_string *s = (zend_string *)*p;
+	*p += GENE_BLOCK_ALIGN(_ZSTR_STRUCT_SIZE(ZSTR_LEN(source)));
+	GC_SET_REFCOUNT(s, 1);
+	GC_TYPE_INFO(s) = GC_STRING | ((IS_STR_PERSISTENT | IS_STR_INTERNED | IS_STR_PERMANENT) << GC_FLAGS_SHIFT);
+	ZSTR_H(s) = zend_string_hash_val(source);
+	ZSTR_LEN(s) = ZSTR_LEN(source);
+	memcpy(ZSTR_VAL(s), ZSTR_VAL(source), ZSTR_LEN(source) + 1);
+	return s;
+}
+
+static HashTable *gene_memory_block_build(char **p, HashTable *source, gene_key_memo *memo);
+
+static void gene_memory_block_val(zval *dst, char **p, zval *val, gene_key_memo *memo) {
+	ZVAL_DEREF(val);
+	switch (Z_TYPE_P(val)) {
+	case IS_STRING:
+		ZVAL_INTERNED_STR(dst, gene_memory_block_str(p, Z_STR_P(val)));
+		break;
+	case IS_ARRAY:
+		if (zend_hash_num_elements(Z_ARRVAL_P(val)) == 0) {
+			ZVAL_EMPTY_ARRAY(dst);
+		} else {
+			ZVAL_ARR(dst, gene_memory_block_build(p, Z_ARRVAL_P(val), memo));
+			Z_TYPE_INFO_P(dst) = IS_ARRAY;
+		}
+		break;
+	case IS_TRUE:
+	case IS_FALSE:
+	case IS_DOUBLE:
+	case IS_LONG:
+		ZVAL_COPY_VALUE(dst, val);
+		break;
+	default:
+		ZVAL_NULL(dst);
+		break;
+	}
+}
+
+static HashTable *gene_memory_block_build(char **p, HashTable *source, gene_key_memo *memo) {
+	HashTable *ht = (HashTable *)*p;
+	char *data = *p + GENE_BLOCK_ALIGN(sizeof(HashTable));
+	zend_string *key;
+	zend_ulong h;
+	zval *val, v;
+
+	*p += gene_block_table_size(source);
+	zend_hash_init(ht, zend_hash_num_elements(source), NULL, NULL, 1);
+	if (GENE_HT_IS_LIST(source)) {
+		ht->nTableMask = HT_MIN_MASK;
+		HT_SET_DATA_ADDR(ht, data);
+		HT_FLAGS(ht) = HASH_FLAG_PACKED | HASH_FLAG_STATIC_KEYS;
+		HT_HASH_RESET_PACKED(ht);
+		ZEND_HASH_FILL_PACKED(ht) {
+			ZEND_HASH_FOREACH_VAL(source, val) {
+				gene_memory_block_val(&v, p, val, memo);
+				ZEND_HASH_FILL_ADD(&v);
+			} ZEND_HASH_FOREACH_END();
+		} ZEND_HASH_FILL_END();
+	} else {
+		ht->nTableMask = HT_SIZE_TO_MASK(ht->nTableSize);
+		HT_SET_DATA_ADDR(ht, data);
+		HT_FLAGS(ht) = HASH_FLAG_STATIC_KEYS;
+		HT_HASH_RESET(ht);
+		ZEND_HASH_FOREACH_KEY_VAL(source, h, key, val) {
+			if (key) {
+				uint32_t slot = GENE_KEY_MEMO_SLOT(key);
+				if (memo->src[slot] != key) {
+					memo->src[slot] = key;
+					memo->dst[slot] = gene_memory_block_str(p, key);
+				}
+				key = memo->dst[slot];
+				gene_memory_block_val(&v, p, val, memo);
+				_zend_hash_append_ex(ht, key, &v, 1);
+			} else {
+				uint32_t idx = ht->nNumUsed++;
+				uint32_t nIndex = (uint32_t)h | ht->nTableMask;
+				Bucket *b = ht->arData + idx;
+				gene_memory_block_val(&v, p, val, memo);
+				ZVAL_COPY_VALUE(&b->val, &v);
+				b->h = h;
+				b->key = NULL;
+				Z_NEXT(b->val) = HT_HASH(ht, nIndex);
+				HT_HASH(ht, nIndex) = HT_IDX_TO_HASH(idx);
+				ht->nNumOfElements++;
+				if ((zend_long)h >= ht->nNextFreeElement) {
+					ht->nNextFreeElement = (zend_long)h < ZEND_LONG_MAX ? (zend_long)h + 1 : ZEND_LONG_MAX;
+				}
+			}
+		} ZEND_HASH_FOREACH_END();
+	}
+	GC_SET_REFCOUNT(ht, 2);
+	GC_ADD_FLAGS(ht, IS_ARRAY_IMMUTABLE);
+	return ht;
+}
+
+/* Persist a business value. Falls back to the generic tree for scalars,
+ * empty arrays and arrays with numeric string keys. */
+static void gene_memory_business_persistent(zval *dst, zval *source) {
+	ZVAL_DEREF(source);
+	if (Z_TYPE_P(source) == IS_ARRAY && zend_hash_num_elements(Z_ARRVAL_P(source)) > 0) {
+		gene_key_memo memo;
+		size_t total = 0;
+		memset(memo.src, 0, sizeof(memo.src));
+		if (EXPECTED(gene_memory_block_size(Z_ARRVAL_P(source), &memo, &total))) {
+			char *block = (char *)pemalloc(total, 1), *p = block;
+			memset(memo.src, 0, sizeof(memo.src));
+			ZVAL_ARR(dst, gene_memory_block_build(&p, Z_ARRVAL_P(source), &memo));
+			Z_TYPE_INFO_P(dst) = IS_ARRAY;
+			ZEND_ASSERT(p == block + total);
+			return;
+		}
+	}
+	gene_memory_zval_persistent(dst, source);
+}
+/* }}} */
+
 static void gene_memory_hash_copy(HashTable *target, HashTable *source) /* {{{ */{
 	zend_string *key;
 	zend_long idx;
@@ -398,7 +588,7 @@ static void gene_memory_zval_persistent(zval *dst, zval *source) /* {{{ */{
 		ZVAL_INTERNED_STR(dst, gene_str_persistent(Z_STRVAL_P(source), Z_STRLEN_P(source)));
 		break;
 	case IS_ARRAY: {
-		gene_hash_init(dst, zend_hash_num_elements(Z_ARRVAL_P(source)));
+		gene_hash_init(dst, zend_hash_num_elements(Z_ARRVAL_P(source)), GENE_HT_IS_LIST(Z_ARRVAL_P(source)));
 		gene_memory_hash_copy(Z_ARRVAL_P(dst), Z_ARRVAL_P(source));
 	}
 		break;
@@ -432,13 +622,19 @@ static void * gene_memory_zval_edit_persistent(zval *dst, zval *source) {
 	zval newv;
 	ZVAL_COPY_VALUE(&old, dst);
 	ZVAL_DEREF(source);
+	if (GENE_MEMORY_IS_BUSINESS()) {
+		gene_memory_business_persistent(&newv, source);
+		ZVAL_COPY_VALUE(dst, &newv);
+		gene_memory_value_release(&old, 1);
+		return NULL;
+	}
 	switch (Z_TYPE_P(source)) {
 	case IS_STRING:
 		ZVAL_INTERNED_STR(&newv,
 				gene_str_persistent(Z_STRVAL_P(source), Z_STRLEN_P(source)));
 		break;
 	case IS_ARRAY: {
-		gene_hash_init(&newv, zend_hash_num_elements(Z_ARRVAL_P(source)));
+		gene_hash_init(&newv, zend_hash_num_elements(Z_ARRVAL_P(source)), GENE_HT_IS_LIST(Z_ARRVAL_P(source)));
 		gene_memory_hash_copy(Z_ARRVAL_P(&newv), Z_ARRVAL_P(source));
 	}
 		break;
@@ -458,7 +654,7 @@ static void * gene_memory_zval_edit_persistent(zval *dst, zval *source) {
 		break;
 	}
 	ZVAL_COPY_VALUE(dst, &newv);
-	gene_memory_value_release(&old, GENE_MEMORY_IS_BUSINESS());
+	gene_memory_value_release(&old, 0);
 	return NULL;
 }
 /* }}} */
@@ -549,6 +745,9 @@ zval *gene_memory_zval_local(zval *dst, zval *source) /* {{{ */
 		ZVAL_NEW_STR(dst, zend_string_init(Z_STRVAL_P(source), Z_STRLEN_P(source), 0));
 		break;
 	case IS_ARRAY:
+		if (GC_FLAGS(Z_ARRVAL_P(source)) & IS_ARRAY_IMMUTABLE) {
+			return gene_memory_zval_local_copy(dst, source);
+		}
 		array_init_size(dst, zend_hash_num_elements(Z_ARRVAL_P(source)));
 		gene_memory_hash_copy_local(Z_ARRVAL_P(dst), Z_ARRVAL_P(source));
 		break;
@@ -577,25 +776,58 @@ zval *gene_memory_zval_local(zval *dst, zval *source) /* {{{ */
  * entries may be overwritten (pefree'd) or evicted while a request still
  * holds the returned value. Framework metadata reads (routes/config/DI) keep
  * using the zero-copy gene_memory_zval_local above. */
-static void gene_memory_hash_copy_deep(HashTable *target, HashTable *source) /* {{{ */{
+static void gene_memory_copy_val(zval *dst, zval *source, gene_key_memo *memo);
+
+/* The source is an existing table, so its keys are unique: buckets can be
+ * appended without lookups and known hashes reused. Row sets share each
+ * key string across rows through the memo (refcounted, request-owned). */
+static void gene_memory_array_copy(zval *dst, HashTable *source, gene_key_memo *memo) /* {{{ */{
+	uint32_t n = zend_hash_num_elements(source);
+	HashTable *ht;
 	zend_string *key;
-	zend_long idx;
-	zval *element;
-	ZEND_HASH_FOREACH_KEY_VAL(source, idx, key, element)
-	{
-		zval rv;
-		gene_memory_zval_local_copy(&rv, element);
+	zend_ulong idx;
+	zval *element, rv;
+
+	array_init_size(dst, n);
+	if (n == 0) {
+		return;
+	}
+	ht = Z_ARRVAL_P(dst);
+	if (gene_memory_copy_bytes_acc) {
+		*gene_memory_copy_bytes_acc += (zend_ulong)n * sizeof(Bucket);
+	}
+	if (GENE_HT_IS_LIST(source)) {
+		zend_hash_real_init_packed(ht);
+		ZEND_HASH_FILL_PACKED(ht) {
+			ZEND_HASH_FOREACH_VAL(source, element) {
+				gene_memory_copy_val(&rv, element, memo);
+				ZEND_HASH_FILL_ADD(&rv);
+			} ZEND_HASH_FOREACH_END();
+		} ZEND_HASH_FILL_END();
+		return;
+	}
+	zend_hash_real_init_mixed(ht);
+	ZEND_HASH_FOREACH_KEY_VAL(source, idx, key, element) {
+		gene_memory_copy_val(&rv, element, memo);
 		if (key) {
-			zend_string *str_key = zend_string_init(ZSTR_VAL(key), ZSTR_LEN(key), 0);
-			zend_symtable_update(target, str_key, &rv);
-			zend_string_release(str_key);
+			uint32_t slot = GENE_KEY_MEMO_SLOT(key);
+			if (memo->src[slot] == key) {
+				_zend_hash_append(ht, memo->dst[slot], &rv);
+			} else {
+				zend_string *k = zend_string_init(ZSTR_VAL(key), ZSTR_LEN(key), 0);
+				ZSTR_H(k) = zend_string_hash_val(key);
+				_zend_hash_append(ht, k, &rv);
+				zend_string_release(k); /* the table holds the reference */
+				memo->src[slot] = key;
+				memo->dst[slot] = k;
+			}
 		} else {
-			zend_hash_index_update(target, idx, &rv);
+			zend_hash_index_add_new(ht, idx, &rv);
 		}
-	}ZEND_HASH_FOREACH_END();
+	} ZEND_HASH_FOREACH_END();
 } /* }}} */
 
-zval *gene_memory_zval_local_copy(zval *dst, zval *source) /* {{{ */
+static void gene_memory_copy_val(zval *dst, zval *source, gene_key_memo *memo) /* {{{ */
 {
 	ZVAL_DEREF(source);
 	switch (Z_TYPE_P(source)) {
@@ -606,11 +838,7 @@ zval *gene_memory_zval_local_copy(zval *dst, zval *source) /* {{{ */
 		ZVAL_NEW_STR(dst, zend_string_init(Z_STRVAL_P(source), Z_STRLEN_P(source), 0));
 		break;
 	case IS_ARRAY:
-		if (gene_memory_copy_bytes_acc) {
-			*gene_memory_copy_bytes_acc += (zend_ulong)zend_hash_num_elements(Z_ARRVAL_P(source)) * sizeof(Bucket);
-		}
-		array_init_size(dst, zend_hash_num_elements(Z_ARRVAL_P(source)));
-		gene_memory_hash_copy_deep(Z_ARRVAL_P(dst), Z_ARRVAL_P(source));
+		gene_memory_array_copy(dst, Z_ARRVAL_P(source), memo);
 		break;
 	case IS_TRUE:
 	case IS_FALSE:
@@ -626,6 +854,23 @@ zval *gene_memory_zval_local_copy(zval *dst, zval *source) /* {{{ */
 	default:
 		ZVAL_NULL(dst);
 		break;
+	}
+} /* }}} */
+
+/* Separate frame: scalar reads must not pay for the memo on the stack. */
+static zend_never_inline void gene_memory_array_copy_root(zval *dst, HashTable *source) {
+	gene_key_memo memo;
+	memset(memo.src, 0, sizeof(memo.src));
+	gene_memory_array_copy(dst, source, &memo);
+}
+
+zval *gene_memory_zval_local_copy(zval *dst, zval *source) /* {{{ */
+{
+	ZVAL_DEREF(source);
+	if (Z_TYPE_P(source) == IS_ARRAY) {
+		gene_memory_array_copy_root(dst, Z_ARRVAL_P(source));
+	} else {
+		gene_memory_copy_val(dst, source, NULL);
 	}
 	return dst;
 } /* }}} */
@@ -818,15 +1063,42 @@ static void gene_cache_lru_remove_nolock(const char *keyString, size_t keyString
  * then re-insert at the tail so iteration order = least→most recent. Lazily
  * allocates the tracking table on first use. */
 static void gene_cache_lru_touch_nolock(const char *keyString, size_t keyString_len) {
-	zend_string *k;
-	if (!GENE_G(cache_lru)) {
-		PALLOC_HASHTABLE(GENE_G(cache_lru));
-		zend_hash_init(GENE_G(cache_lru), 8, NULL, NULL, 1);
+	HashTable *lru = GENE_G(cache_lru);
+	zend_string *k = NULL;
+	zval *zv;
+	if (!lru) {
+		PALLOC_HASHTABLE(lru);
+		zend_hash_init(lru, 8, NULL, NULL, 1);
+		zend_hash_real_init_mixed(lru);
+		GENE_G(cache_lru) = lru;
 	}
-	gene_cache_lru_remove_nolock(keyString, keyString_len);
-	k = gene_str_persistent(keyString, keyString_len);
-	zend_hash_add_empty_element(GENE_G(cache_lru), k);
+	zv = zend_hash_str_find(lru, keyString, keyString_len);
+	if (zv) {
+		k = ((Bucket *)zv)->key;
+		if ((Bucket *)zv == lru->arData + (lru->nNumUsed - 1)) {
+			return; /* already most recent */
+		}
+		/* Interned flag: the delete leaves the key alive for re-insertion. */
+		zend_hash_del(lru, k);
+	} else {
+		k = gene_str_persistent(keyString, keyString_len);
+	}
+	zend_hash_add_empty_element(lru, k);
 	/* key now owned by the tracking table; freed on removal/destroy. */
+}
+
+/* Least-recent key in amortized O(1). Evicting always removes the first live
+ * slot, so tombstones pile up at the front and a scan from slot 0 costs O(cap)
+ * per insert once the cache is full. nInternalPointer is kept at the first
+ * live slot instead: deletes never move live entries before it, inserts append
+ * and the engine remaps it on rehash. */
+static zend_string *gene_cache_lru_head_nolock(HashTable *lru) {
+	uint32_t pos = lru->nInternalPointer;
+	while (pos < lru->nNumUsed && Z_ISUNDEF(lru->arData[pos].val)) {
+		pos++;
+	}
+	lru->nInternalPointer = pos;
+	return pos < lru->nNumUsed ? lru->arData[pos].key : NULL;
 }
 
 /* Evict oldest tracked business entries until the partition fits the cap. */
@@ -838,17 +1110,12 @@ static void gene_cache_lru_evict_nolock(void) {
 		return;
 	}
 	while ((zend_long)zend_hash_num_elements(lru) > cap) {
-		zend_string *victim = NULL;
-		zend_string *iter_key;
+		zend_string *victim = gene_cache_lru_head_nolock(lru);
 		char vbuf[256];
 		char *vk;
 		size_t vlen;
 		int vheap = 0;
 
-		ZEND_HASH_FOREACH_STR_KEY(lru, iter_key) {
-			victim = iter_key;
-			break; /* head = least-recently-used */
-		} ZEND_HASH_FOREACH_END();
 		if (!victim) {
 			break;
 		}
@@ -905,61 +1172,6 @@ void gene_cache_lru_destroy(void) {
 	}
 	pefree(lru, 1);
 	GENE_G(cache_lru) = NULL;
-}
-/* }}} */
-
-/** {{{ zend_long gene_cache_effective_reserve(void)
- * [GENE_FIX:2026-08-23 AUTO-RESERVE] cache_reserve is internal headroom for
- * the frozen bucket array, not a user-tuned capacity — a value <=
- * cache_max_items is structurally contradictory (the table fills before the
- * LRU cap is reached, eviction never triggers, new business keys are refused)
- * and can never be intentional. Auto-correct UPWARD to max_items + margin
- * (cost: extra memory only); never lower max_items, which would silently
- * change eviction semantics. The user-visible warning lives in
- * Application::workerReady(); this function only computes the value actually
- * used for the pre-extend. */
-zend_long gene_cache_effective_reserve(void) {
-	zend_long reserve = GENE_G(cache_reserve);
-	zend_long max_items = GENE_G(cache_max_items);
-
-	if (max_items > 0 && reserve <= max_items) {
-		zend_long margin = max_items / 4;
-		if (margin < 64) {
-			margin = 64;
-		}
-		return max_items + margin;
-	}
-	return reserve;
-}
-/* }}} */
-
-/** {{{ void gene_memory_reserve(void)
- * [GENE_FIX:2026-08-23 UAF-1] Called from Application::workerReady() at the
- * freeze boundary. Pre-extends GENE_MEMORY_TABLE() by the effective reserve (see
- * gene_cache_effective_reserve) so post-freeze business inserts fit without
- * resizing the bucket array. [GENE_FIX:2026-08-24 MEM-RW] Since Gene\Memory's
- * own set/del/rateLimit/lock/unlock/incr/decr/mset also write into this same
- * table after the freeze now (not just Gene\Cache), this headroom is shared
- * by both; raise gene.cache_reserve if a worker does a lot of new-key churn
- * via either API. Combined with the insert guard in gene_memory_set() (and
- * the equivalent guards in rateLimit()/lock()/gene_memory_adjust()), this
- * keeps the arData address constant after the freeze, which is the
- * invariant the lock-free read path and the borrowed-pointer readers rely
- * on. */
-void gene_memory_reserve(void) {
-	zend_long reserve = gene_cache_effective_reserve();
-	/* [GENE_FIX:2026-08-23 IDEMPOTENT] Never extend once the freeze flag is
-	 * set: a post-freeze zend_hash_extend can pemalloc+move arData, breaking
-	 * the very invariant this function exists to protect. workerReady() now
-	 * early-returns on repeat calls; this guard protects against any future
-	 * caller reaching here after the freeze. */
-	if (!GENE_MEMORY_TABLE() || reserve <= 0 || GENE_G(worker_ready)) {
-		return;
-	}
-	GENE_CACHE_WRLOCK();
-	zend_hash_extend(GENE_MEMORY_TABLE(),
-			GENE_MEMORY_TABLE()->nNumUsed + (uint32_t)reserve, 0);
-	GENE_CACHE_WRUNLOCK();
 }
 /* }}} */
 
@@ -1039,7 +1251,11 @@ static void gene_memory_store(char *keyString, size_t keyString_len, zval *zvalu
 		 * resize cannot move the route table. Bound growth with TTL (and
 		 * cache_max_items for the business partition), not by failing the
 		 * insert. */
-		gene_memory_zval_persistent(&ret, zvalue);
+		if (GENE_MEMORY_IS_BUSINESS()) {
+			gene_memory_business_persistent(&ret, zvalue);
+		} else {
+			gene_memory_zval_persistent(&ret, zvalue);
+		}
 		key = gene_str_persistent(keyString, keyString_len);
 		gene_symtable_update(GENE_MEMORY_TABLE(), key, &ret);
 			/* key is now owned by the hash table; do not free here.
@@ -1349,7 +1565,7 @@ static zval * gene_memory_set_val(zval *val, char *keyString, size_t keyString_l
 		if (zvalue) {
 			gene_memory_zval_persistent(&tmp, zvalue);
 		} else {
-			gene_hash_init(&tmp, 1);
+			gene_hash_init(&tmp, 1, 0);
 		}
 		keyS = gene_str_persistent(keyString, keyString_len);
 		copyval = gene_symtable_update(Z_ARRVAL_P(val), keyS, &tmp);
@@ -1359,9 +1575,12 @@ static zval * gene_memory_set_val(zval *val, char *keyString, size_t keyString_l
 		/* Intermediate path hit a leaf (string/long). Promote to a directory
 		 * so nested segments do not Z_ARRVAL_P a non-array (debug Zend then
 		 * reports HashTable "is being destroyed"). */
-		gene_hash_init(&tmp, 1);
-		keyS = gene_str_persistent(keyString, keyString_len);
-		copyval = gene_symtable_update(Z_ARRVAL_P(val), keyS, &tmp);
+		zval old;
+		ZVAL_COPY_VALUE(&old, copyval);
+		/* Replace in place: the bucket keeps its key, a new one would leak. */
+		gene_hash_init(&tmp, 1, 0);
+		ZVAL_COPY_VALUE(copyval, &tmp);
+		gene_memory_value_release(&old, GENE_MEMORY_IS_BUSINESS());
 	}
 	if (!zvalue && copyval && Z_TYPE_P(copyval) != IS_ARRAY) {
 		return NULL;
@@ -1397,8 +1616,14 @@ void gene_memory_set_by_router(char *keyString, size_t keyString_len, char *path
 	}
 	GENE_CACHE_WRLOCK();
 	copyval = zend_symtable_str_find(GENE_MEMORY_TABLE(), keyString, keyString_len);
-	if (copyval == NULL || Z_TYPE_P(copyval) != IS_ARRAY) {
-		gene_hash_init(&ret, 0);
+	if (copyval != NULL && Z_TYPE_P(copyval) != IS_ARRAY) {
+		zval old;
+		ZVAL_COPY_VALUE(&old, copyval);
+		gene_hash_init(&ret, 0, 0);
+		ZVAL_COPY_VALUE(copyval, &ret);
+		gene_memory_value_release(&old, GENE_MEMORY_IS_BUSINESS());
+	} else if (copyval == NULL) {
+		gene_hash_init(&ret, 0, 0);
 		keyS = gene_str_persistent(keyString, keyString_len);
 		copyval = gene_symtable_update(GENE_MEMORY_TABLE(), keyS, &ret);
 	}

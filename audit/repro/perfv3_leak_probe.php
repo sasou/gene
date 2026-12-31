@@ -112,7 +112,7 @@ $ok &= probe('policy chain + webscan + dispatch + cleanup', 20000, function ($i)
 
 echo "\n== 2. persistent business table (100k distinct keys) ==\n";
 foreach ([0, 10000] as $max) {
-    $out = child("$php -d gene.cache_max_items=$max -d gene.cache_reserve=" . ($max ? 12800 : 4096) . ' ' . escapeshellarg(__FILE__),
+    $out = child("$php -d gene.cache_max_items=$max " . escapeshellarg(__FILE__),
         ['PV3_CHILD' => 'persist', 'PV3_N' => '100000']);
     $r = json_decode(trim($out), true) ?: [];
     printf("cache_max_items=%-6d items=%-7s private +%s KB\n", $max, $r['items'] ?? '?', $r['grow_kb'] ?? '?');
@@ -139,7 +139,8 @@ $app->autoload(__DIR__ . "/app")->load("router.php", __DIR__ . "/config/");
 $app->trustProxies(["proxies" => ["127.0.0.1/32"]])->requestId(["bytes" => 8])
     ->webscan(["white_dir" => ["cms"]])->secureHeaders()->csrf(["allow_same_site" => true]);
 $c = new \Gene\Cache\Cache(["sign" => "w:"]);
-$c->processCached("strrev", ["k" . ($GLOBALS["_GET"]["i"] ?? 0)]);
+$h = new class { function p($k) { return strrev($k); } };
+$c->processCached([$h, "p"], ["k" . ($GLOBALS["_GET"]["i"] ?? 0)]);
 $app->run();
 } else {
 echo "plain";

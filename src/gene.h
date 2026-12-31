@@ -104,7 +104,12 @@ static inline uint64_t gene_hrtime(void) {
 		QueryPerformanceFrequency(&freq);
 	}
 	QueryPerformanceCounter(&count);
-	return (uint64_t)((count.QuadPart * 1000000000ULL) / (uint64_t)freq.QuadPart);
+	/* Split before scaling: count * 1e9 wraps 64 bits after ~30 minutes of
+	 * uptime at the usual 10 MHz QPC frequency. */
+	{
+		uint64_t c = (uint64_t)count.QuadPart, f = (uint64_t)freq.QuadPart;
+		return (c / f) * 1000000000ULL + ((c % f) * 1000000000ULL) / f;
+	}
 #elif defined(HAVE_CLOCK_GETTIME)
 	struct timespec ts;
 	if (EXPECTED(clock_gettime(CLOCK_MONOTONIC, &ts) == 0)) {
@@ -369,11 +374,6 @@ static zend_always_inline gene_ctx_cold *gene_ctx_cold_get(gene_request_context 
   * business entries. 0 = unlimited (default, fully backward-compatible);
   * when > 0, business writes evict the oldest tracked entries past the cap. */
 zend_long cache_max_items;
-/* [GENE_FIX:2026-08-23 UAF-1] Headroom (in slots) pre-extended into
- * GENE_G(cache) at workerReady() so post-freeze business inserts never
- * resize the bucket array. From php.ini gene.cache_reserve — do NOT zero in
- * php_gene_init_globals. */
-zend_long cache_reserve;
 /* [GENE_FIX:2026-08-23 UAF-5] Set on the first Gene\Cache business-layer
  * write after the workerReady() freeze. Once set, the read path keeps taking
  * the rwlock even when worker_ready is 1 — the lock-free fast path is only

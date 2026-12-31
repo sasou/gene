@@ -97,8 +97,9 @@ bool gene_factory_load_class(char *className, size_t tmp_len, zval *classObject)
 	zend_class_entry *pdo_ptr = gene_fast_lookup_class(className, tmp_len);
 
 	if (pdo_ptr) {
-		object_init_ex(classObject, pdo_ptr);
-		return 1;
+		/* Abstract class / interface / enum: the Error is already thrown and
+		 * classObject holds no object, so callers must not touch it. */
+		return object_init_ex(classObject, pdo_ptr) == SUCCESS;
 	}
 	return 0;
 }
@@ -248,7 +249,9 @@ bool gene_factory(char *className, size_t tmp_len, zval *params, zval *classObje
 	zend_class_entry *pdo_ptr = gene_fast_lookup_class(className, tmp_len);
 
 	if (pdo_ptr) {
-		object_init_ex(classObject, pdo_ptr);
+		if (UNEXPECTED(object_init_ex(classObject, pdo_ptr) != SUCCESS)) {
+			return 0;
+		}
 		if (pdo_ptr->constructor) {
 			zval ret;
 			ZVAL_UNDEF(&ret);

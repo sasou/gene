@@ -1455,53 +1455,18 @@ PHP_METHOD(gene_application, webscan) {
 PHP_METHOD(gene_application, workerReady) {
 	zval *self = getThis();
 	/* [GENE_FIX:2026-08-23 IDEMPOTENT] workerReady is a once-per-worker
-	 * bootstrap hook: the freeze flag, bucket-array reserve and ctx-pool
-	 * prewarm are one-shot by nature. Absorb per-request misuse (calling it
-	 * from onRequest) with an early return �� otherwise every call re-takes
-	 * the write lock and re-runs zend_hash_extend(), which, once the table
-	 * has filled past nTableSize-reserve, does a full pemalloc+memcpy+rehash
-	 * per request AND moves arData post-freeze, invalidating every borrowed
-	 * route/DI/config pointer (reintroducing the UAF that UAF-1 eliminated).
-	 * The contradictory-config warning would also hit error_log on every
-	 * request instead of once per worker. */
+	 * bootstrap hook: the freeze flag and ctx-pool prewarm
+	 * are one-shot by nature, so per-request misuse (calling it from
+	 * onRequest) returns early. */
 	if (GENE_G(worker_ready)) {
 		if (self) {
 			RETURN_ZVAL(self, 1, 0);
 		}
 		RETURN_TRUE;
 	}
-	/* [GENE_FIX:2026-08-23 P2-3] cache_reserve must exceed cache_max_items:
-	 * with reserve <= max_items the frozen table fills up before the LRU cap
-	 * is ever reached, so eviction never triggers and new business keys land
-	 * in an unbounded table — the Gene\Cache layer degrades to permanent
-	 * growth. (The old cache_insert_refused guard was never real; R11.)
-	 * [GENE_FIX:2026-08-23 AUTO-RESERVE] The contradiction can never be
-	 * intentional (reserve is internal bucket-array headroom, not a business
-	 * capacity), so gene_memory_reserve() auto-corrects it upward to
-	 * max_items + margin; warn here so operators still fix php.ini.
-	 * [GENE_FIX:2026-08-23 SW-LOG] In Swoole mode (runtime_type >= 2) this
-	 * runs inside the workerStart callback where an uncaught exception from
-	 * the Gene\Exception error handler kills the worker and the master
-	 * respawns it �� an endless crash loop. Log-only via gene_log_diag() so
-	 * the service keeps running; FPM keeps the loud user-handler path. */
-	if (GENE_G(cache_max_items) > 0
-			&& GENE_G(cache_reserve) <= GENE_G(cache_max_items)) {
-		if (GENE_G(runtime_type) >= 2) {
-			gene_log_diag(E_WARNING,
-				"Gene: gene.cache_reserve (" ZEND_LONG_FMT ") must be greater than gene.cache_max_items (" ZEND_LONG_FMT "); effective reserve auto-corrected to " ZEND_LONG_FMT " so LRU eviction can trigger before the frozen table fills; please raise gene.cache_reserve in php.ini",
-				GENE_G(cache_reserve), GENE_G(cache_max_items),
-				gene_cache_effective_reserve());
-		} else {
-			php_error_docref(NULL, E_WARNING,
-				"Gene: gene.cache_reserve (" ZEND_LONG_FMT ") must be greater than gene.cache_max_items (" ZEND_LONG_FMT "); effective reserve auto-corrected to " ZEND_LONG_FMT " so LRU eviction can trigger before the frozen table fills; please raise gene.cache_reserve in php.ini",
-				GENE_G(cache_reserve), GENE_G(cache_max_items),
-				gene_cache_effective_reserve());
-		}
-	}
-	/* [GENE_FIX:2026-08-23 UAF-1] Reserve bucket-array headroom BEFORE
-	 * flipping the freeze flag so no reader can observe the table mid-extend.
-	 * After this point the arData address must stay constant. */
-	gene_memory_reserve();
+	/* The framework table needs no headroom: post-freeze writes to it are
+	 * refused (gene_memory_write_allowed) and business keys live in
+	 * business_cache, so its arData address stays constant from here on. */
 	GENE_G(worker_ready) = 1;
 	if (GENE_G(runtime_type) >= 2 && GENE_G(ctx_pool_size) == 0) {
 		gene_request_context_pool_prewarm(-1);
@@ -1509,9 +1474,8 @@ PHP_METHOD(gene_application, workerReady) {
 	/* [GENE_FIX:2026-08-24 NOTICE-1] Removed the one-time "cache_max_items=0
 	 * leaves entries unbounded" advisory: 0 (unbounded) is the documented
 	 * default and a perfectly ordinary, often intentional choice, not a
-	 * misconfiguration �� unlike the reserve<=max_items case above, there is
-	 * no contradictory state to warn about here, so logging on every worker
-	 * boot was pure noise for the common case. cache_unlimited_noticed stays
+	 * misconfiguration �� logging it on every
+	 * worker boot was pure noise for the common case. cache_unlimited_noticed stays
 	 * a no-op field for now rather than removing the ini/global wholesale. */
 	if (self) {
 		RETURN_ZVAL(self, 1, 0);

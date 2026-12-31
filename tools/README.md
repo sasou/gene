@@ -10,6 +10,12 @@
 | `task_gene_build.bat` | Windows | 单源码树构建任务：`buildconf` → `configure` → `nmake`，全部可用 `GENE_*` 环境变量覆盖 |
 | `build_gene_task.bat` | Windows | 最小化本机任务（`config.nice.bat` + `nmake php_gene.dll`），对应根 `AGENTS.md` 的 Windows 构建流程 |
 
+## 性能工具
+
+| 脚本 | 用途 |
+|------|------|
+| `hotpath_bench.php` | 进程内热路径微基准（ns/op 与请求堆增长），支持 `--json`、`--filter=`；用于两个构建的 A/B，CPU 会变频，应交替多轮取最小值 |
+
 ## 验收工具
 
 `acceptance/` 为 FPM/Swoole 验收套件（含 `verify_5_6_6*.php`、`swoole_entry_verify.php`、`linux_swoole_verify.sh` 等），用法与判定规则见 `acceptance/README.md`。

@@ -12,8 +12,8 @@
  *        store 构造半截条目，验证 cachedVersion / cachedVersionBatch 两条代表性
  *        路径（其余四处代码形态相同）。
  *
- *   P2-3 cache_reserve <= cache_max_items 时 LRU 淘汰永不触发、冻结后新键被静默
- *        拒写。修复后：workerReady() 发现配置矛盾即 E_WARNING（子进程验证）。
+ *   P2-3 cache_reserve 已于 6.2.12 删除（业务键使用独立的表），workerReady()
+ *        对任何取值都不再告警（子进程验证）。
  *
  * 运行：php audit\repro\p2_defects.php
  */
@@ -121,7 +121,7 @@ check('batch half entries -> recompute all (no NULL deref)',
     is_array($rb2) && count($rb2) === 2 && $producer->calls === 4
     && $rb2[0]['n'] === 3 && $rb2[1]['n'] === 4);
 
-echo "== P2-3: workerReady 校验 cache_reserve > cache_max_items（子进程） ==\n";
+echo "== P2-3: workerReady 不再校验 cache_reserve（子进程） ==\n";
 $childScript = sys_get_temp_dir() . '\\p2_workerready.php';
 file_put_contents($childScript, "<?php\n\\Gene\\Application::workerReady();\necho \"workerReady done\\n\";\n");
 $runChild = function ($reserve, $maxItems) use ($childScript) {
@@ -134,8 +134,8 @@ $runChild = function ($reserve, $maxItems) use ($childScript) {
     return implode("\n", $o);
 };
 $bad = $runChild(4096, 10000);
-check('contradictory config (4096 <= 10000) triggers E_WARNING',
-    strpos($bad, 'gene.cache_reserve') !== false && strpos($bad, 'gene.cache_max_items') !== false);
+check('former contradictory config (4096 <= 10000) is silent',
+    strpos($bad, 'workerReady done') !== false && strpos($bad, 'cache_reserve') === false);
 $good = $runChild(65536, 10000);
 check('sane config (65536 > 10000) stays silent', strpos($good, 'cache_reserve') === false);
 $off = $runChild(0, 0);

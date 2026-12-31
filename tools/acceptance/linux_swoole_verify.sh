@@ -614,7 +614,6 @@ if ((RUN_WEB)); then
                 -d gene.ctx_pool_max=512 \
                 -d gene.ctx_pool_prewarm=512 \
                 -d gene.cache_max_items=10000 \
-                -d gene.cache_reserve=16384 \
                 -d gene.swoole_auto_cleanup=1 \
                 public/swoole.php
         ) >"$OUT/demo-web-swoole.log" 2>&1 &

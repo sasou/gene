@@ -996,7 +996,7 @@ int validCheck(zval *self, zval *date_field, zval *rules, int is_group) {
 								return isValid;
 							}
 						} else {
-							if (zend_hash_str_exists(Z_ARRVAL_P(errors), Z_STRVAL_P(date_field), Z_STRLEN_P(date_field)) == 0) {
+							if (date_field_val && zend_hash_str_exists(Z_ARRVAL_P(errors), Z_STRVAL_P(date_field), Z_STRLEN_P(date_field)) == 0) {
 								Z_TRY_ADDREF_P(date_field_val);
 								setRefCount(values);
 								zend_hash_str_update(Z_ARRVAL_P(values), Z_STRVAL_P(date_field), Z_STRLEN_P(date_field), date_field_val);
@@ -1053,7 +1053,7 @@ int validCheck(zval *self, zval *date_field, zval *rules, int is_group) {
 								return isValid;
 							}
 						} else {
-							if (zend_hash_str_exists(Z_ARRVAL_P(errors), Z_STRVAL_P(date_field), Z_STRLEN_P(date_field)) == 0) {
+							if (date_field_val && zend_hash_str_exists(Z_ARRVAL_P(errors), Z_STRVAL_P(date_field), Z_STRLEN_P(date_field)) == 0) {
 								Z_TRY_ADDREF_P(date_field_val);
 								setRefCount(values);
 								zend_hash_str_update(Z_ARRVAL_P(values), Z_STRVAL_P(date_field), Z_STRLEN_P(date_field), date_field_val);

@@ -36,6 +36,7 @@ $testFiles = [
     'PerfV3Test.php',
     'HttpToolV4Test.php',
     'V4RegressionTest.php',
+    'MemoryStorageTest.php',
     'DemoLoadTest.php'
 ];
 
@@ -228,6 +229,7 @@ class TestRunner
     'PerfV3Test.php',
     'HttpToolV4Test.php',
     'V4RegressionTest.php',
+    'MemoryStorageTest.php',
             'DemoLoadTest.php'
         ];
         
